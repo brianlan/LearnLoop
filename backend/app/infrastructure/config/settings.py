@@ -98,7 +98,7 @@ class Settings(BaseSettings):
     math_solution_vlm_timeout_seconds: float = Field(default=120.0, gt=0)
     math_solution_vlm_provider: str = Field(default="openai")
     math_solution_vlm_api_mode: Literal["chat", "responses"] = Field(default="chat")
-    math_solution_vlm_reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] = Field(default="high")
+    math_solution_vlm_reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] = Field(default="high")
 
     english_solution_vlm_endpoint: str = Field(default="https://example-english-solution-provider.invalid/api")
     english_solution_vlm_model: str = Field(default="replace-me")

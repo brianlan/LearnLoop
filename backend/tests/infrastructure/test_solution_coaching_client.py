@@ -143,10 +143,13 @@ async def test_coaching_vlm_client_selects_english_settings_and_prompt() -> None
 
 
 @pytest.mark.asyncio
-async def test_solution_vlm_client_builds_policy_prompt_and_uses_solution_config() -> None:
+async def test_solution_vlm_client_builds_policy_prompt_and_uses_solution_config(monkeypatch) -> None:
+    monkeypatch.setenv("MATH_SOLUTION_VLM_REASONING_EFFORT", "max")
+
     async def completion_fn(**kwargs):
         assert kwargs["model"] == "openai/solution-model"
         assert kwargs["api_key"] == "solution-key"
+        assert kwargs["reasoning_effort"] == "max"
         messages = kwargs["messages"]
         assert messages[0]["role"] == "system"
         assert messages[1]["role"] == "user"
@@ -736,10 +739,13 @@ def _build_coaching_client_responses(
 
 
 @pytest.mark.asyncio
-async def test_solution_vlm_client_responses_mode_happy_path() -> None:
+async def test_solution_vlm_client_responses_mode_happy_path(monkeypatch) -> None:
     """Responses mode should parse output_text and validate solution schema."""
+    monkeypatch.setenv("MATH_SOLUTION_VLM_REASONING_EFFORT", "max")
+
     async def responses_fn(**kwargs):
         # Verify Responses API structure
+        assert kwargs["reasoning"] == {"effort": "max"}
         assert "instructions" in kwargs
         assert "input" in kwargs
         assert kwargs["input"][0]["role"] == "user"

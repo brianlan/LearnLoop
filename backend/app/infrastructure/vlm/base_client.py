@@ -49,7 +49,7 @@ class BaseVLMClient:
         provider: str = "openai",
         api_mode: Literal["chat", "responses"] = "chat",
         reasoning_effort: Literal[
-            "none", "minimal", "low", "medium", "high", "xhigh"
+            "none", "minimal", "low", "medium", "high", "xhigh", "max"
         ] = "none",
         completion_fn: Callable[..., Any] | None = None,
         responses_fn: Callable[..., Any] | None = None,

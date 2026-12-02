@@ -325,7 +325,7 @@ Runtime settings are read from the backend's local `backend/.env` file (the Comp
 | `MATH_SOLUTION_VLM_TIMEOUT_SECONDS` | Math solution generation VLM request timeout | `120` |
 | `MATH_SOLUTION_VLM_PROVIDER` | Math solution generation VLM LiteLLM provider | `openai` |
 | `MATH_SOLUTION_VLM_API_MODE` | Math solution VLM API contract (`chat` or `responses`) | `chat` |
-| `MATH_SOLUTION_VLM_REASONING_EFFORT` | Math solution VLM reasoning effort (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`) | `high` |
+| `MATH_SOLUTION_VLM_REASONING_EFFORT` | Math solution VLM reasoning effort (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`). Use `max` with a provider and model that support it in the selected API mode. | `high` |
 | `ENGLISH_SOLUTION_VLM_ENDPOINT` | English solution generation VLM endpoint | example placeholder |
 | `ENGLISH_SOLUTION_VLM_MODEL` | English solution generation VLM model identifier | `replace-me` |
 | `ENGLISH_SOLUTION_VLM_API_KEY` | English solution generation VLM credential | `replace-me` |
