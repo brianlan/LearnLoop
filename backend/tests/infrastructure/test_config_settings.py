@@ -89,9 +89,6 @@ def test_settings_reasoning_effort_defaults_to_high(monkeypatch) -> None:
     ],
 )
 def test_settings_rejects_invalid_reasoning_effort(monkeypatch, field, value) -> None:
-    monkeypatch.setenv("HELPER_VLM_ENDPOINT", "https://example.com")
-    monkeypatch.setenv("HELPER_VLM_MODEL", "test-model")
-    monkeypatch.setenv("HELPER_VLM_API_KEY", "test-key")
     monkeypatch.setenv(field.upper(), value)
 
     with pytest.raises(ValidationError) as exc_info:
