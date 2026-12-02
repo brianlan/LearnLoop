@@ -421,7 +421,7 @@ async def test_begin_run_guard_and_reset_after_run() -> None:
 async def test_probe_request_carries_configured_reasoning_effort() -> None:
     """The health probe request carries each profile's configured effort (#677)."""
     settings = _build_settings(
-        helper_vlm_reasoning_effort="low",
+        helper_vlm_reasoning_effort="max",
         **UNCONFIGURED_VALIDATOR2,
     )
     harness = _ProbeHarness()
@@ -436,7 +436,7 @@ async def test_probe_request_carries_configured_reasoning_effort() -> None:
     chat_call = next(
         c for c in harness.chat_calls if c["api_base"] == "https://helper_vlm.example/api"
     )
-    assert chat_call["reasoning_effort"] == "low"
+    assert chat_call["reasoning_effort"] == "max"
     # Profiles left at the default still send the default value.
     other_call = next(
         c

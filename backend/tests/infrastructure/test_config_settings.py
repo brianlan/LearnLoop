@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from app.infrastructure.config.profile_status import VLM_PROFILE_PREFIXES
 from app.infrastructure.config.settings import Settings
 
 
@@ -53,21 +54,6 @@ def test_settings_rejects_invalid_api_mode(monkeypatch) -> None:
     assert "helper_vlm_api_mode" in error_str.lower()
 
 
-REASONING_EFFORT_PROFILES = (
-    "helper_vlm",
-    "variant_generator_vlm",
-    "variant_validator_vlm",
-    "variant_validator2_vlm",
-    "math_ingestion_vlm",
-    "english_ingestion_vlm",
-    "grading_vlm",
-    "math_solution_vlm",
-    "english_solution_vlm",
-    "math_coaching_vlm",
-    "english_coaching_vlm",
-)
-
-
 def test_settings_reasoning_effort_defaults_to_high(monkeypatch) -> None:
     """Every VLM profile should default its reasoning effort to 'high' (#677)."""
     monkeypatch.setenv("HELPER_VLM_ENDPOINT", "https://example.com")
@@ -76,20 +62,14 @@ def test_settings_reasoning_effort_defaults_to_high(monkeypatch) -> None:
 
     settings = Settings()
 
-    for prefix in REASONING_EFFORT_PROFILES:
+    for prefix in VLM_PROFILE_PREFIXES:
         assert getattr(settings, f"{prefix}_reasoning_effort") == "high", prefix
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("helper_vlm_reasoning_effort", "ultra"),
-        ("helper_vlm_reasoning_effort", "max"),
-        ("math_solution_vlm_reasoning_effort", "ultra"),
-    ],
-)
-def test_settings_rejects_invalid_reasoning_effort(monkeypatch, field, value) -> None:
-    monkeypatch.setenv(field.upper(), value)
+@pytest.mark.parametrize("prefix", VLM_PROFILE_PREFIXES)
+def test_settings_rejects_invalid_reasoning_effort(monkeypatch, prefix) -> None:
+    field = f"{prefix}_reasoning_effort"
+    monkeypatch.setenv(field.upper(), "ultra")
 
     with pytest.raises(ValidationError) as exc_info:
         Settings()
@@ -99,10 +79,12 @@ def test_settings_rejects_invalid_reasoning_effort(monkeypatch, field, value) ->
     assert error["type"] == "literal_error"
 
 
-def test_math_solution_settings_accepts_max_reasoning_effort(monkeypatch) -> None:
-    monkeypatch.setenv("MATH_SOLUTION_VLM_REASONING_EFFORT", "max")
+@pytest.mark.parametrize("prefix", VLM_PROFILE_PREFIXES)
+def test_settings_accepts_max_reasoning_effort(monkeypatch, prefix) -> None:
+    field = f"{prefix}_reasoning_effort"
+    monkeypatch.setenv(field.upper(), "max")
 
-    assert Settings().math_solution_vlm_reasoning_effort == "max"
+    assert getattr(Settings(), field) == "max"
 
 
 def test_settings_accepts_valid_reasoning_effort(monkeypatch) -> None:

@@ -6,7 +6,7 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.domain.whiteboard import sanitize_whiteboard_dsl
-from app.infrastructure.config.settings import Settings, get_settings
+from app.infrastructure.config.settings import ReasoningEffort, Settings, get_settings
 from app.infrastructure.vlm.base_client import (
     FAILURE_CODE_INVALID_RESPONSE,
     FAILURE_CODE_NETWORK,
@@ -132,9 +132,7 @@ class _BaseSolutionCoachingVLMClient(BaseVLMClient):
         timeout_seconds: float,
         provider: str = "openai",
         api_mode: Literal["chat", "responses"] = "chat",
-        reasoning_effort: Literal[
-            "none", "minimal", "low", "medium", "high", "xhigh", "max"
-        ] = "none",
+        reasoning_effort: ReasoningEffort = "none",
         completion_fn: Callable[..., Any] | None = None,
         responses_fn: Callable[..., Any] | None = None,
     ) -> None:

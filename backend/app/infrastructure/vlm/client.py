@@ -9,6 +9,7 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.domain.state import FAILURE_CODE_STALE_PREVIEW as FAILURE_CODE_STALE_PREVIEW
+from app.infrastructure.config.settings import ReasoningEffort
 from app.infrastructure.vlm.base_client import (
     FAILURE_CODE_INVALID_RESPONSE,
     FAILURE_CODE_NETWORK,
@@ -195,9 +196,7 @@ def _build_vlm_client(
     timeout_seconds: float,
     provider: str = "openai",
     api_mode: Literal["chat", "responses"] = "chat",
-    reasoning_effort: Literal[
-        "none", "minimal", "low", "medium", "high", "xhigh"
-    ] = "none",
+    reasoning_effort: ReasoningEffort = "none",
     completion_fn: Callable[..., Any] | None = None,
     responses_fn: Callable[..., Any] | None = None,
     extraction_system_prompt: str = MATH_EXTRACTION_SYSTEM_PROMPT,
@@ -278,9 +277,7 @@ class VLMClient(BaseVLMClient):
         timeout_seconds: float,
         provider: str = "openai",
         api_mode: Literal["chat", "responses"] = "chat",
-        reasoning_effort: Literal[
-            "none", "minimal", "low", "medium", "high", "xhigh"
-        ] = "none",
+        reasoning_effort: ReasoningEffort = "none",
         completion_fn: Callable[..., Any] | None = None,
         responses_fn: Callable[..., Any] | None = None,
         extraction_system_prompt: str = MATH_EXTRACTION_SYSTEM_PROMPT,

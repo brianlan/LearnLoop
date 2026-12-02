@@ -10,6 +10,7 @@ from litellm.exceptions import APIError as LiteLLMAPIError
 from litellm.exceptions import APIConnectionError, Timeout, UnsupportedParamsError
 from pydantic import ValidationError
 
+from app.infrastructure.config.settings import ReasoningEffort
 from app.infrastructure.vlm._models import _ChatCompletionResponse
 from app.infrastructure.vlm._photonmark import recover_responses_payload
 
@@ -48,9 +49,7 @@ class BaseVLMClient:
         timeout_seconds: float,
         provider: str = "openai",
         api_mode: Literal["chat", "responses"] = "chat",
-        reasoning_effort: Literal[
-            "none", "minimal", "low", "medium", "high", "xhigh", "max"
-        ] = "none",
+        reasoning_effort: ReasoningEffort = "none",
         completion_fn: Callable[..., Any] | None = None,
         responses_fn: Callable[..., Any] | None = None,
         error_factory: Callable[..., BaseException] | None = None,

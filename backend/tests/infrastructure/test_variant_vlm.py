@@ -1153,7 +1153,7 @@ def test_builders_thread_per_profile_reasoning_effort() -> None:
         update={
             "variant_generator_vlm_reasoning_effort": "none",
             "variant_validator_vlm_reasoning_effort": "minimal",
-            "variant_validator2_vlm_reasoning_effort": "xhigh",
+            "variant_validator2_vlm_reasoning_effort": "max",
             "helper_vlm_reasoning_effort": "low",
         }
     )
@@ -1165,5 +1165,5 @@ def test_builders_thread_per_profile_reasoning_effort() -> None:
 
     assert generator._reasoning_effort == "none"
     assert validator is not None and validator._reasoning_effort == "minimal"
-    assert validator2 is not None and validator2._reasoning_effort == "xhigh"
+    assert validator2 is not None and validator2._reasoning_effort == "max"
     assert helper._reasoning_effort == "low"

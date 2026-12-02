@@ -1020,14 +1020,14 @@ def test_solution_client_honors_per_subject_reasoning_effort() -> None:
         english_solution_vlm_endpoint="https://solution.example/api",
         english_solution_vlm_model="solution-model",
         english_solution_vlm_api_key="solution-key",
-        english_solution_vlm_reasoning_effort="none",
+        english_solution_vlm_reasoning_effort="max",
     )
 
     math_client = SolutionVLMClient(settings=math_settings, subject="math")
     english_client = SolutionVLMClient(settings=english_settings, subject="english")
 
     assert math_client._reasoning_effort == "minimal"
-    assert english_client._reasoning_effort == "none"
+    assert english_client._reasoning_effort == "max"
 
 
 def test_coaching_client_honors_per_subject_reasoning_effort() -> None:
@@ -1036,7 +1036,7 @@ def test_coaching_client_honors_per_subject_reasoning_effort() -> None:
         math_coaching_vlm_endpoint="https://coaching.example/api",
         math_coaching_vlm_model="coaching-model",
         math_coaching_vlm_api_key="coaching-key",
-        math_coaching_vlm_reasoning_effort="low",
+        math_coaching_vlm_reasoning_effort="max",
     )
     english_settings = Settings(
         english_coaching_vlm_endpoint="https://coaching.example/api",
@@ -1048,5 +1048,5 @@ def test_coaching_client_honors_per_subject_reasoning_effort() -> None:
     math_client = CoachingVLMClient(settings=math_settings, subject="math")
     english_client = CoachingVLMClient(settings=english_settings, subject="english")
 
-    assert math_client._reasoning_effort == "low"
+    assert math_client._reasoning_effort == "max"
     assert english_client._reasoning_effort == "xhigh"
