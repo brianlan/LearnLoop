@@ -187,7 +187,7 @@ def test_builders_honor_reasoning_effort_override(monkeypatch: Any) -> None:
     """Builders forward each profile's configured reasoning effort (#677)."""
     settings = _settings(
         helper_vlm_reasoning_effort="none",
-        math_ingestion_vlm_reasoning_effort="minimal",
+        math_ingestion_vlm_reasoning_effort="max",
         english_ingestion_vlm_reasoning_effort="xhigh",
         grading_vlm_reasoning_effort="low",
     )
@@ -197,7 +197,7 @@ def test_builders_honor_reasoning_effort_override(monkeypatch: Any) -> None:
     )
 
     assert build_helper_vlm_client(settings)._reasoning_effort == "none"
-    assert build_math_ingestion_vlm_client(settings)._reasoning_effort == "minimal"
+    assert build_math_ingestion_vlm_client(settings)._reasoning_effort == "max"
     assert build_english_ingestion_vlm_client(settings)._reasoning_effort == "xhigh"
     assert build_grading_vlm_client(settings)._reasoning_effort == "low"
 
