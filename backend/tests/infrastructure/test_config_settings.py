@@ -80,19 +80,29 @@ def test_settings_reasoning_effort_defaults_to_high(monkeypatch) -> None:
         assert getattr(settings, f"{prefix}_reasoning_effort") == "high", prefix
 
 
-@pytest.mark.parametrize("value", ["ultra", "max"])
-def test_settings_rejects_invalid_reasoning_effort(monkeypatch, value) -> None:
-    """Values outside the canonical vocabulary are rejected at load (#677)."""
-    monkeypatch.setenv("HELPER_VLM_ENDPOINT", "https://example.com")
-    monkeypatch.setenv("HELPER_VLM_MODEL", "test-model")
-    monkeypatch.setenv("HELPER_VLM_API_KEY", "test-key")
-    monkeypatch.setenv("HELPER_VLM_REASONING_EFFORT", value)
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("helper_vlm_reasoning_effort", "ultra"),
+        ("helper_vlm_reasoning_effort", "max"),
+        ("math_solution_vlm_reasoning_effort", "ultra"),
+    ],
+)
+def test_settings_rejects_invalid_reasoning_effort(monkeypatch, field, value) -> None:
+    monkeypatch.setenv(field.upper(), value)
 
     with pytest.raises(ValidationError) as exc_info:
         Settings()
 
-    error_str = str(exc_info.value)
-    assert "helper_vlm_reasoning_effort" in error_str.lower()
+    error = exc_info.value.errors()[0]
+    assert error["loc"] == (field,)
+    assert error["type"] == "literal_error"
+
+
+def test_math_solution_settings_accepts_max_reasoning_effort(monkeypatch) -> None:
+    monkeypatch.setenv("MATH_SOLUTION_VLM_REASONING_EFFORT", "max")
+
+    assert Settings().math_solution_vlm_reasoning_effort == "max"
 
 
 def test_settings_accepts_valid_reasoning_effort(monkeypatch) -> None:
