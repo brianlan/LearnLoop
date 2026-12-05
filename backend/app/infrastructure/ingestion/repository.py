@@ -1472,14 +1472,12 @@ async def complete_variant_batch_if_all_submitted(
     collection = _collection(database)
     for _ in range(_MAX_OCC_ATTEMPTS):
         batch = await _load_batch_for_update(database, batch_id, user_id)
-        if batch.get("status") == BatchState.COMPLETED.value:
-            # Terminal state: a concurrent submit already completed the batch
-            # after this caller's item was committed. Idempotent success.
-            return True
         if batch.get("status") != BatchState.ACTIVE.value:
-            # Expired/abandoned/deleted by a raced close: the item record
-            # already committed. Respect the terminal batch — never overwrite
-            # its status or spin the retry loop on it (#726).
+            # Terminal batch — completed by a concurrent submit after this
+            # caller's item committed (idempotent success), or expired/
+            # abandoned/deleted by a raced close (the item record already
+            # committed). Respect it: never overwrite the status or spin the
+            # retry loop on it (#726).
             return True
         all_submitted = True
         has_submitted = False

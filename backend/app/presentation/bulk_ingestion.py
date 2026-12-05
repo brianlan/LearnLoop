@@ -313,10 +313,11 @@ async def abandon_batch(
 ) -> BatchResponse:
     """Explicitly close the current batch ("Start a new batch", #726).
 
-    Idempotent for already-closed owned batches; missing or foreign batches
-    map to the same 404 contract. A live submit reservation yields a
-    retryable 409 instead of closing mid-submit.
+    Idempotent for already-closed owned batches; invalid, missing or foreign
+    batches map to the same 404 contract. A live submit reservation yields
+    a retryable 409 instead of closing mid-submit.
     """
+    parse_object_id(batch_id, resource_name="Batch")
     try:
         updated_batch = await abandon_batch_repo(
             database, batch_id, user["_id"], now=datetime.now(UTC)
@@ -1048,6 +1049,19 @@ async def _submit_variant_batch(
                 tags=tags,
                 now=now,
             )
+        except StorageObjectNotFoundError:
+            # Close + cleanup raced an earlier admission's post-commit await:
+            # the outstanding crop object is gone. Map it to the same
+            # per-item admission failure so the results that did commit are
+            # still returned (#726 review). Other storage errors stay visible.
+            item_results.append(
+                _submit_item_failure(
+                    item_id,
+                    "VARIANT_AUDIT_MISSING",
+                    "Item crop is no longer available",
+                )
+            )
+            continue
         except ApiError as exc:
             item_results.append(_submit_item_failure(item_id, exc.code, exc.message))
             continue

@@ -234,16 +234,6 @@ async def process_item(
     crop_object_key = storage.build_object_key(
         str(user_id), crop_extension, category="ingestion/crops"
     )
-    storage.put_object(settings.s3_bucket, crop_object_key, crop_bytes, crop_content_type)
-    crop_meta = build_crop_image(
-        bucket=settings.s3_bucket,
-        object_key=crop_object_key,
-        content_type=crop_content_type,
-        size_bytes=len(crop_bytes),
-        width=crop_width,
-        height=crop_height,
-        uploaded_at=current,
-    )
 
     try:
         client = await _select_client(subject, math_client, english_client)
@@ -303,36 +293,49 @@ async def process_item(
     canonical_graph_dsl, graph_dsl_reasons = sanitize_graph_dsl_for_storage(
         result.graph_dsl
     )
+    # Upload only once extraction succeeded: the provider used the in-memory
+    # bytes, so a close during the request can no longer orphan the crop of
+    # a failed attempt (#726 review).
+    storage.put_object(settings.s3_bucket, crop_object_key, crop_bytes, crop_content_type)
+    crop_meta = build_crop_image(
+        bucket=settings.s3_bucket,
+        object_key=crop_object_key,
+        content_type=crop_content_type,
+        size_bytes=len(crop_bytes),
+        width=crop_width,
+        height=crop_height,
+        uploaded_at=finished_at,
+    )
     try:
         saved = await save_item_extraction_success(
-        database,
-        batch_id,
-        user_id,
-        item_id,
-        crop=crop_meta,
-        draft={
-            "text": normalized_text,
-            "problemType": result.problem_type,
-            "graphDsl": canonical_graph_dsl,
-            "correctAnswer": result.correct_answer,
-            "tags": [],
-            "subject": subject,
-        },
-        extraction={
-            "success": True,
-            "model": result.model,
-            "rawText": result.text,
-            "rawProblemType": result.problem_type,
-            "rawGraphDsl": result.graph_dsl,
-            "rawProviderResponse": result.raw_provider_response,
-            "failureCode": None,
-            "failureMessage": "; ".join(graph_dsl_reasons) or None,
-            "requestStartedAt": current,
-            "requestFinishedAt": finished_at,
-        },
-        lease_until=item.get("leaseUntil"),
-        now=finished_at,
-    )
+            database,
+            batch_id,
+            user_id,
+            item_id,
+            crop=crop_meta,
+            draft={
+                "text": normalized_text,
+                "problemType": result.problem_type,
+                "graphDsl": canonical_graph_dsl,
+                "correctAnswer": result.correct_answer,
+                "tags": [],
+                "subject": subject,
+            },
+            extraction={
+                "success": True,
+                "model": result.model,
+                "rawText": result.text,
+                "rawProblemType": result.problem_type,
+                "rawGraphDsl": result.graph_dsl,
+                "rawProviderResponse": result.raw_provider_response,
+                "failureCode": None,
+                "failureMessage": "; ".join(graph_dsl_reasons) or None,
+                "requestStartedAt": current,
+                "requestFinishedAt": finished_at,
+            },
+            lease_until=item.get("leaseUntil"),
+            now=finished_at,
+        )
     except BatchClosedError:
         # A close+cleanup raced the in-flight extraction: the fenced write
         # refused the result, so the just-created crop must not be orphaned
@@ -347,6 +350,13 @@ async def process_item(
         )
         return
     if not saved:
+        # Confirmed rejected write (lost lease/variant confirmed): the crop
+        # belongs to no item — remove it (#726 review). An ambiguous database
+        # failure keeps the crop: only a definite rejection may delete it.
+        try:
+            storage.delete_object(settings.s3_bucket, crop_object_key)
+        except StorageObjectNotFoundError:
+            pass
         logger.info(
             "Discarding extraction result for %s: lease no longer owned",
             item_id,

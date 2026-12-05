@@ -59,6 +59,17 @@ function isGraphDslInvalidError(err: unknown): err is ApiError {
   );
 }
 
+const SUBMISSION_IN_PROGRESS_STATUS = 409;
+const SUBMISSION_IN_PROGRESS_CODE = "SUBMISSION_IN_PROGRESS";
+
+function isSubmissionInProgressError(err: unknown): err is ApiError {
+  return (
+    err instanceof ApiError &&
+    err.status === SUBMISSION_IN_PROGRESS_STATUS &&
+    err.code === SUBMISSION_IN_PROGRESS_CODE
+  );
+}
+
 interface BulkIngestionWizardProps {
   initialBatchId?: string;
   onComplete?: () => void;
@@ -239,7 +250,13 @@ export function BulkIngestionWizard({
       const response = await createBatch(mode);
       setBatchAndStep(response.batch);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create batch");
+      if (isSubmissionInProgressError(err)) {
+        // Another tab is mid-submit (#726): keep Create available and show
+        // the retryable message inline, like the abandon retry.
+        setUploadError(err.message);
+      } else {
+        setError(err instanceof Error ? err.message : "Failed to create batch");
+      }
     } finally {
       setIsLoading(false);
     }

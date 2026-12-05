@@ -238,6 +238,35 @@ describe("BulkIngestionWizard", () => {
     expect(mocks.createBatch).toHaveBeenCalledWith("original");
   });
 
+  it("keeps create available when a submission is already in progress", async () => {
+    mocks.getActiveBatch.mockRejectedValue(
+      new ApiError("No active batch found", 404, "NOT_FOUND"),
+    );
+    mocks.createBatch.mockRejectedValue(
+      new ApiError(
+        "A submission is in progress; try again shortly",
+        409,
+        "SUBMISSION_IN_PROGRESS",
+      ),
+    );
+
+    render(<BulkIngestionWizard />);
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-create-batch")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("bulk-wizard-create-batch"));
+
+    // Retryable busy response shows inline so Create stays usable (#726).
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-upload-error")).toHaveTextContent(
+        "A submission is in progress; try again shortly",
+      );
+    });
+    expect(screen.queryByTestId("bulk-wizard-error")).not.toBeInTheDocument();
+    expect(screen.getByTestId("bulk-wizard-create-batch")).toBeInTheDocument();
+  });
+
   it("creates a variant batch with the selected mode", async () => {
     mocks.getActiveBatch.mockRejectedValue(
       new ApiError("No active batch found", 404, "NOT_FOUND"),

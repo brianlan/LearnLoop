@@ -339,6 +339,65 @@ async def test_cleanup_deletes_source_and_crop_media(
 
 
 @pytest.mark.asyncio
+async def test_cleanup_preserves_crop_referenced_by_saved_problem(
+    database: FakeDatabase,
+    storage: FakeStorage,
+    user_id: ObjectId,
+    settings: Settings,
+) -> None:
+    """A crop stored as a saved Problem's sourceImage survives cleanup (#726)."""
+    batch = await create_batch(database, user_id, settings)
+    source_image = build_source_image(
+        bucket="media",
+        object_key="users/u/source.png",
+        content_type="image/png",
+        size_bytes=10,
+        sha256="sha",
+        uploaded_at=datetime.now(UTC),
+    )
+    image = await add_source_image(database, batch["_id"], user_id, source_image, order=0)
+    items = await add_items_for_image(
+        database, batch["_id"], user_id, image["imageId"], item_count=2, starting_order=0
+    )
+
+    owned_crop_key = "users/u/crop-owned.png"
+    spare_crop_key = "users/u/crop-spare.png"
+    items[0]["crop"] = {"bucket": "media", "objectKey": owned_crop_key}
+    items[1]["crop"] = {"bucket": "media", "objectKey": spare_crop_key}
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"items": items}},
+    )
+    storage.seed("media", source_image["objectKey"], b"source")
+    storage.seed("media", owned_crop_key, b"owned")
+    storage.seed("media", spare_crop_key, b"spare")
+
+    # An original submit stored the crop as the Problem's source image; a
+    # soft-deleted problem can be restored, so it protects the crop too.
+    await database["problems"].insert_one(
+        {
+            "userId": user_id,
+            "sourceImage": {"bucket": "media", "objectKey": owned_crop_key},
+            "isDeleted": True,
+        }
+    )
+
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"status": BatchState.EXPIRED.value}},
+    )
+    cleaned = await run_batch_cleanup(database, storage)
+    assert cleaned == 1
+
+    # The problem-owned crop survives; temporary media is removed.
+    assert storage.get_object("media", owned_crop_key) == b"owned"
+    with pytest.raises(StorageObjectNotFoundError):
+        storage.get_object("media", spare_crop_key)
+    with pytest.raises(StorageObjectNotFoundError):
+        storage.get_object("media", source_image["objectKey"])
+
+
+@pytest.mark.asyncio
 async def test_cleanup_ignores_missing_media(
     database: FakeDatabase,
     user_id: ObjectId,
