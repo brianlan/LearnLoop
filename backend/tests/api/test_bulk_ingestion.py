@@ -5160,3 +5160,104 @@ async def test_variant_submit_cleanup_between_admissions_maps_missing_crop(
     assert await database["problems"].count_documents({}) == 1
     audit_keys = [key for (_, key) in storage.objects if "/problems/audit/" in key]
     assert len(audit_keys) == 1
+
+
+@pytest.mark.asyncio
+async def test_detection_lease_recovery_uses_production_bson_dates(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+    helper_vlm: FakeHelperVLMClient,
+) -> None:
+    """BSON-decoded leases (timezone-naive UTC) compare UTC-safely (#727).
+
+    PyMongo decodes BSON dates as naive UTC while the fakes keep aware
+    values; both live and expired leases must behave identically after the
+    roundtrip through the production codec.
+    """
+    from bson import decode as bson_decode, encode as bson_encode
+
+    def bson_decoded(value: datetime) -> datetime:
+        return bson_decode(bson_encode({"value": value}))["value"]
+
+    database = bulk_app.state.fake_database
+    batch_id, image_id = await create_batch_with_image(authenticated_bulk_client)
+
+    async def seed_detecting(lease_until: datetime) -> None:
+        await database["ingestion_batches"].update_one(
+            {"_id": ObjectId(batch_id)},
+            {
+                "$set": {
+                    "images.0.status": ImageState.DETECTING.value,
+                    "images.0.detection.detectToken": "stale-token",
+                    "images.0.detection.detectLeaseUntil": bson_decoded(lease_until),
+                    "updatedAt": datetime.now(UTC),
+                }
+            },
+        )
+
+    # A live lease keeps the image detecting on both read paths.
+    await seed_detecting(datetime.now(UTC) + timedelta(seconds=300))
+    detail = await authenticated_bulk_client.get(
+        f"/api/v1/ingestion-batches/{batch_id}"
+    )
+    assert detail.status_code == 200
+    assert detail.json()["batch"]["images"][0]["status"] == "detecting"
+    active = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+    assert active.status_code == 200
+    assert active.json()["batch"]["images"][0]["status"] == "detecting"
+
+    # An expired lease recovers on the active read too.
+    await seed_detecting(datetime.now(UTC) - timedelta(seconds=60))
+    active = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+    assert active.status_code == 200
+    image = active.json()["batch"]["images"][0]
+    assert image["status"] == "detect-failed"
+    assert image["detection"]["failureCode"] == "detection-lease-expired"
+
+    # The recovered image is retryable without deleting it.
+    helper_vlm.responses.append(
+        make_detection_result(
+            subject="math",
+            boxes=[ProblemBox(x=0, y=0, width=1, height=1)],
+        )
+    )
+    retry = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images/{image_id}/detect"
+    )
+    assert retry.status_code == 200
+    assert retry.json()["batch"]["images"][0]["status"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_out_of_image_detection_box_fails_retryably(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+    helper_vlm: FakeHelperVLMClient,
+) -> None:
+    """A provider box wholly outside the image never persists as ready (#727).
+
+    The box passes pre-expansion validation, then clamps to a negative
+    size; the final geometry must fail retryably instead.
+    """
+    batch_id, image_id = await create_batch_with_image(
+        authenticated_bulk_client, make_valid_png_bytes(width=100, height=100)
+    )
+    helper_vlm.responses.append(
+        make_detection_result(
+            subject="math",
+            boxes=[ProblemBox(x=120, y=10, width=10, height=20)],
+        )
+    )
+
+    response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images/{image_id}/detect"
+    )
+    assert response.status_code == 200
+    image = response.json()["batch"]["images"][0]
+    assert image["status"] == "detect-failed"
+    assert image["detection"]["failureCode"] == "detection-invalid-boxes"
+    assert not image.get("boxes")
+
+    database = bulk_app.state.fake_database
+    stored = await database["ingestion_batches"].find_one({"_id": ObjectId(batch_id)})
+    assert stored.get("items", []) == []

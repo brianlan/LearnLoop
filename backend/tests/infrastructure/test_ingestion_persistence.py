@@ -36,6 +36,7 @@ from app.infrastructure.ingestion.repository import (
     reserve_items_for_original_submit,
     reset_item_for_retry,
     recover_stale_image_detections,
+    is_detection_lease_valid,
     save_image_boxes_and_subject,
     save_image_detection_failure,
     save_image_detection_success,
@@ -1703,3 +1704,19 @@ async def test_backfill_variation_failure_kinds_ignores_non_variant_and_pass() -
     database[INGESTION_BATCHES_COLLECTION].seed(batch, pass_batch)
 
     assert await backfill_variation_failure_kinds(database) == 0
+
+
+def test_is_detection_lease_valid_normalizes_naive_bson_dates() -> None:
+    """PyMongo-decoded leases (naive UTC) compare safely against now (#727)."""
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    assert is_detection_lease_valid(
+        datetime(2026, 1, 1, 12, 1, tzinfo=UTC), now=now
+    )
+    assert is_detection_lease_valid(datetime(2026, 1, 1, 12, 1), now=now)
+    assert not is_detection_lease_valid(
+        datetime(2026, 1, 1, 11, 59, tzinfo=UTC), now=now
+    )
+    assert not is_detection_lease_valid(datetime(2026, 1, 1, 11, 59), now=now)
+    # Legacy rows without a parsable lease never hold.
+    assert not is_detection_lease_valid(None, now=now)
+    assert not is_detection_lease_valid("soon", now=now)

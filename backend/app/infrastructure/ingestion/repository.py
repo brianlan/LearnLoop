@@ -619,6 +619,21 @@ async def save_image_detection_failure(
     )
 
 
+def is_detection_lease_valid(lease_until: Any, *, now: datetime) -> bool:
+    """True while an in-flight detection lease still holds (#727).
+
+    PyMongo decodes BSON dates as timezone-naive UTC while the fakes keep
+    the stored aware value, so normalize before comparing against the
+    aware clock. A missing or non-datetime lease is a legacy row that
+    never holds.
+    """
+    if not isinstance(lease_until, datetime):
+        return False
+    if lease_until.tzinfo is None:
+        lease_until = lease_until.replace(tzinfo=UTC)
+    return lease_until > now
+
+
 async def recover_stale_image_detections(
     database: Any,
     batch_id: str | ObjectId,
@@ -633,12 +648,7 @@ async def recover_stale_image_detections(
     ``detect-failed`` lets reads and retries offer one-click re-detection
     instead of waiting forever. Returns the number of recovered images.
     """
-    await _load_batch_for_update(database, batch_id, user_id)
-    batch = await _collection(database).find_one(
-        {"_id": _object_id(batch_id), "userId": user_id}
-    )
-    if batch is None:
-        return 0
+    batch = await _load_batch_for_update(database, batch_id, user_id)
 
     recovered = 0
     for image in batch.get("images", []):
@@ -646,7 +656,7 @@ async def recover_stale_image_detections(
             continue
         detection = image.get("detection") or {}
         lease_until = detection.get("detectLeaseUntil")
-        if lease_until is not None and lease_until > now:
+        if is_detection_lease_valid(lease_until, now=now):
             continue
         # Fence on the exact stale lease (or its absence) so a concurrent
         # re-claim with a fresh token cannot be clobbered.

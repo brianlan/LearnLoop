@@ -295,11 +295,26 @@ test.describe("Bulk ingestion E2E", () => {
     const imageId = testId!.replace("bulk-detect-image-", "");
 
     // Keep detection in flight so the reload lands mid-detection.
-    await setFakeVlmOverride(request, "delay", "detection", 1, 3000);
+    await setFakeVlmOverride(request, "delay", "detection", 1, 8000);
     await page.getByTestId(`bulk-detect-run-${imageId}`).click();
-    await expect(page.getByTestId(`bulk-detect-status-${imageId}`)).toHaveText(
-      "Detecting boxes...",
-    );
+
+    // The original tab keeps its uploaded snapshot until the synchronous
+    // POST returns, so synchronize on the server having claimed the image.
+    const batchId = await getActiveBatchId(request, session);
+    await expect
+      .poll(async () => {
+        const response = await request.get(
+          `${API_BASE}/ingestion-batches/${batchId}`,
+          { headers: { Cookie: session.cookieHeader } },
+        );
+        expect(response, "fetch batch during detection").toBeOK();
+        const payload = await response.json();
+        const image = (payload.batch?.images ?? []).find(
+          (candidate: { imageId: string }) => candidate.imageId === imageId,
+        );
+        return image?.status;
+      })
+      .toBe("detecting");
 
     await page.reload();
     await waitForStep(page, "detect");

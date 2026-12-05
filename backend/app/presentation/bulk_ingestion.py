@@ -43,6 +43,7 @@ from app.infrastructure.ingestion.repository import (
     get_active_batch_for_user,
     get_batch,
     is_batch_expired,
+    is_detection_lease_valid,
     mark_item_deleted,
     renew_submit_reservation,
     request_variation_generation,
@@ -165,7 +166,7 @@ def _has_stale_detecting_image(batch: Document, now: datetime) -> bool:
         if image.get("status") != ImageState.DETECTING.value:
             continue
         lease_until = (image.get("detection") or {}).get("detectLeaseUntil")
-        if lease_until is None or lease_until <= now:
+        if not is_detection_lease_valid(lease_until, now=now):
             return True
     return False
 
@@ -342,6 +343,9 @@ async def get_active_batch(
     batch = await get_active_batch_for_user(database, user["_id"])
     if batch is None:
         raise ApiError(404, "NOT_FOUND", "No active batch found")
+    # Detail reads and the active read share the lease-expiry rule, so an
+    # interrupted detection recovers no matter which read finds it (#727).
+    batch = await _recover_stale_detections(database, batch, batch["_id"], user["_id"])
     return BatchResponse(**serialize_batch(batch))
 
 
@@ -493,8 +497,18 @@ async def detect_image_boxes(
             result = await vlm.detect_problem_boxes(
                 image_base64=base64.b64encode(image_bytes).decode()
             )
-            detected_boxes = expand_boxes_with_margins(
-                validate_boxes([box.model_dump() for box in result.boxes], None, None),
+            # Validate the FINAL geometry: a provider box wholly outside the
+            # image can pass pre-expansion validation, then clamp to a
+            # negative-size crop (#727). Such detections fail retryably
+            # instead of persisting an unusable ready box.
+            detected_boxes = validate_boxes(
+                expand_boxes_with_margins(
+                    validate_boxes(
+                        [box.model_dump() for box in result.boxes], None, None
+                    ),
+                    source_image.get("width"),
+                    source_image.get("height"),
+                ),
                 source_image.get("width"),
                 source_image.get("height"),
             )
@@ -507,6 +521,19 @@ async def detect_image_boxes(
                 boxes=detected_boxes,
                 model=result.model,
                 raw_provider_response=result.raw_provider_response,
+                detect_token=detect_token,
+                now=datetime.now(UTC),
+            )
+        except InvalidBoxError as exc:
+            await save_image_detection_failure(
+                database,
+                batch_id,
+                user["_id"],
+                image_id,
+                failure_code="detection-invalid-boxes",
+                failure_message=(
+                    f"Detection returned an unusable box: {exc}; run Detect again."
+                ),
                 detect_token=detect_token,
                 now=datetime.now(UTC),
             )
@@ -539,10 +566,11 @@ async def detect_image_boxes(
     # persists ready/detect-failed; a hard process death is covered by the
     # detection lease recovery (#727).
     detect_task = asyncio.create_task(_detect_and_persist())
-    try:
-        await asyncio.shield(detect_task)
-    except asyncio.CancelledError:
-        raise
+    # The client may disconnect mid-request (reload/navigation cancels this
+    # handler). The shield keeps the task running so the paid VLM result
+    # still persists ready/detect-failed; hard process death is covered by
+    # the detection lease recovery (#727). Cancellation propagates naturally.
+    await asyncio.shield(detect_task)
 
     updated_batch = await get_batch(database, batch_id, user["_id"])
     if updated_batch is None:
