@@ -602,30 +602,20 @@ async def extend_batch_expiry(
 ) -> None:
     """Slide an active batch's expiry forward on user activity (#728).
 
-    ``expiresAt`` becomes ``max(existing, now + ttl)`` so an actively worked
-    batch never expires mid-session while a truly abandoned batch still
-    expires naturally. Only ACTIVE rows match, so an already-expired batch
-    is never resurrected. ``$set`` (not ``$max``) keeps FakeCollection and
-    MongoDB behavior identical.
+    One atomic guarded write: only an owned ACTIVE batch whose stored
+    deadline is still live (``expiresAt > now``) and earlier than the
+    candidate (``expiresAt < candidate``) is renewed, so out-of-order
+    concurrent renewals can never shorten the deadline and an overdue row
+    is never revived. Mongo compares the stored date server-side; the fake
+    mirrors that with UTC-safe datetime comparisons.
     """
-    batch = await _collection(database).find_one(
-        {"_id": _object_id(batch_id), "userId": user_id}
-    )
-    if batch is None or batch.get("status") != BatchState.ACTIVE.value:
-        return
-    expires_at = batch.get("expiresAt")
-    # PyMongo decodes BSON dates as timezone-naive UTC while ``now`` is
-    # aware; normalize so the comparison works on production Mongo (#728).
-    if isinstance(expires_at, datetime) and expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=UTC)
     candidate = now + timedelta(seconds=ttl_seconds)
-    if expires_at is not None and expires_at > candidate:
-        return
     await _collection(database).update_one(
         {
             "_id": _object_id(batch_id),
             "userId": user_id,
             "status": BatchState.ACTIVE.value,
+            "expiresAt": {"$gt": now, "$lt": candidate},
         },
         {"$set": {"expiresAt": candidate}},
     )

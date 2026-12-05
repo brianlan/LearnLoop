@@ -324,6 +324,9 @@ async def get_active_batch(
         )
         if latest is not None:
             expired_at = latest.get("expiresAt")
+            if isinstance(expired_at, datetime) and expired_at.tzinfo is None:
+                # BSON-decoded naive UTC: mark it explicitly in the payload.
+                expired_at = expired_at.replace(tzinfo=UTC)
             raise ApiError(
                 404,
                 "NOT_FOUND",
@@ -1186,6 +1189,16 @@ async def submit_batch(
         )
 
     now = datetime.now(UTC)
+    # A non-terminal submit is user activity: slide the deadline once
+    # before dispatch. The completed replay above and the expired 409 stay
+    # untouched, and the guarded write never revives an overdue row (#728).
+    await extend_batch_expiry(
+        database,
+        batch_id,
+        user["_id"],
+        now=now,
+        ttl_seconds=get_app_settings().bulk_ingestion_batch_ttl_seconds,
+    )
     if is_variant_mode(batch.get("ingestionMode")):
         return await _submit_variant_batch(
             database, adapter, storage, batch_id, user["_id"], batch, now

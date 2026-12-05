@@ -1506,12 +1506,12 @@ async def test_extend_batch_expiry_slides_only_forward(
     )
     assert (await get_batch(database, batch["_id"], user_id))["expiresAt"] == original
 
-    # Later activity slides the expiry to activity time + ttl.
+    # Activity while still live slides the expiry to activity time + ttl.
     await extend_batch_expiry(
-        database, batch["_id"], user_id, now=NOW + timedelta(hours=2), ttl_seconds=3600
+        database, batch["_id"], user_id, now=NOW + timedelta(minutes=30), ttl_seconds=3600
     )
     loaded = await get_batch(database, batch["_id"], user_id)
-    assert loaded["expiresAt"] == NOW + timedelta(hours=2, seconds=3600)
+    assert loaded["expiresAt"] == NOW + timedelta(minutes=30, seconds=3600)
 
 
 @pytest.mark.asyncio
@@ -1628,12 +1628,12 @@ async def test_extend_batch_expiry_handles_production_bson_dates(
     stored = await get_batch(database, batch["_id"], user_id)
     assert stored["expiresAt"] == naive_expiry
 
-    # Later candidate: slides forward.
+    # Activity while still live slides forward past the naive deadline.
     await extend_batch_expiry(
-        database, batch["_id"], user_id, now=NOW + timedelta(hours=2), ttl_seconds=3600
+        database, batch["_id"], user_id, now=NOW + timedelta(minutes=30), ttl_seconds=3600
     )
     stored = await get_batch(database, batch["_id"], user_id)
-    assert stored["expiresAt"] == NOW + timedelta(hours=2, seconds=3600)
+    assert stored["expiresAt"] == NOW + timedelta(minutes=30, seconds=3600)
 
 
 @pytest.mark.asyncio
@@ -1657,3 +1657,70 @@ async def test_latest_expired_unfinished_batch_handles_production_bson_dates(
         database, user_id, now=NOW
     )
     assert unexpired is None
+
+
+@pytest.mark.asyncio
+async def test_extend_batch_expiry_is_atomic_forward_only(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    """The guarded write enforces live-only, forward-only renewal (#728)."""
+    batch = await create_batch(database, user_id, settings, now=NOW)
+    coll = database[INGESTION_BATCHES_COLLECTION]
+
+    # A newer renewal lands first.
+    newer_candidate = NOW + timedelta(hours=2)
+    await coll.update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"expiresAt": newer_candidate}},
+    )
+
+    # An out-of-order older renewal (candidate earlier than stored) must
+    # match nothing and never shorten the deadline.
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW + timedelta(seconds=30), ttl_seconds=3600
+    )
+    stored = await get_batch(database, batch["_id"], user_id)
+    assert stored["expiresAt"] == newer_candidate
+
+    # An overdue row still marked active is never revived by a renewal.
+    overdue = NOW - timedelta(seconds=60)
+    await coll.update_one(
+        {"_id": batch["_id"], "status": BatchState.ACTIVE.value},
+        {"$set": {"expiresAt": overdue}},
+    )
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW, ttl_seconds=3600
+    )
+    stored = await get_batch(database, batch["_id"], user_id)
+    assert stored["expiresAt"] == overdue
+
+
+@pytest.mark.asyncio
+async def test_worker_extraction_write_does_not_extend_expiry(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    """Background worker writes leave the deadline untouched (#728)."""
+    batch, image, items = await _batch_with_items(database, user_id, settings)
+    item_id = items[0]["itemId"]
+    coll = database[INGESTION_BATCHES_COLLECTION]
+    known_deadline = NOW + timedelta(hours=3)
+    await coll.update_one(
+        {"_id": batch["_id"]}, {"$set": {"expiresAt": known_deadline}}
+    )
+    lease_until = NOW + timedelta(minutes=5)
+    await coll.update_one(
+        {"_id": batch["_id"], "items.itemId": item_id},
+        {"$set": {"items.$.status": ItemState.EXTRACTING.value, "items.$.leaseUntil": lease_until}},
+    )
+
+    saved = await save_item_extraction_success(
+        database, batch["_id"], user_id, item_id,
+        crop={"bucket": "media", "objectKey": "users/u/crop.png"},
+        draft={"text": "2+2=?"},
+        extraction={"success": True, "model": "vlm-1"},
+        lease_until=lease_until, now=NOW,
+    )
+    assert saved is True
+
+    stored = await get_batch(database, batch["_id"], user_id)
+    assert stored["expiresAt"] == known_deadline

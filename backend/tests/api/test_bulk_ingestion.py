@@ -5214,3 +5214,150 @@ async def test_interactive_mutation_with_production_bson_expires_at(
 
     active = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
     assert active.status_code == 200
+
+
+async def _seed_known_deadline(bulk_app: FastAPI, batch_id: str, *, seconds: int = 60):
+    """Seed a known live deadline so assertions avoid clock resolution."""
+    database: FakeDatabase = bulk_app.state.fake_database
+    deadline = datetime.now(UTC) + timedelta(seconds=seconds)
+    await database["ingestion_batches"].update_one(
+        {"_id": ObjectId(batch_id)}, {"$set": {"expiresAt": deadline}}
+    )
+    return deadline
+
+
+async def _stored_deadline(bulk_app: FastAPI, batch_id: str):
+    stored = await bulk_app.state.fake_database["ingestion_batches"].find_one(
+        {"_id": ObjectId(batch_id)}
+    )
+    return stored["expiresAt"]
+
+
+@pytest.mark.asyncio
+async def test_commit_and_draft_edit_slide_batch_expiry(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+    helper_vlm: FakeHelperVLMClient,
+    math_ingestion_vlm: FakeIngestionVLMClient,
+) -> None:
+    """Commit and draft PATCH are interactive activity and renew (#728)."""
+    # Commit: detect first, seed a known deadline, then commit.
+    batch_id, image_id = await create_batch_with_image(authenticated_bulk_client)
+    helper_vlm.responses.append(
+        make_detection_result(
+            subject="math",
+            boxes=[ProblemBox(x=0, y=0, width=1, height=1)],
+        )
+    )
+    detect_response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images/{image_id}/detect"
+    )
+    assert detect_response.status_code == 200
+    seeded = await _seed_known_deadline(bulk_app, batch_id)
+    commit_response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images/{image_id}/commit"
+    )
+    assert commit_response.status_code == 200
+    assert (await _stored_deadline(bulk_app, batch_id)) > seeded
+
+    # Draft PATCH on a ready item renews again.
+    item_batch, _image_id, item_id = await create_ready_item(
+        authenticated_bulk_client, bulk_app, helper_vlm, math_ingestion_vlm
+    )
+    seeded = await _seed_known_deadline(bulk_app, item_batch)
+    draft_response = await authenticated_bulk_client.patch(
+        f"/api/v1/ingestion-batches/{item_batch}/items/{item_id}",
+        json={"correctAnswer": "B"},
+    )
+    assert draft_response.status_code == 200
+    assert (await _stored_deadline(bulk_app, item_batch)) > seeded
+
+
+@pytest.mark.asyncio
+async def test_reads_and_media_streams_do_not_extend_expiry(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+    helper_vlm: FakeHelperVLMClient,
+    math_ingestion_vlm: FakeIngestionVLMClient,
+) -> None:
+    """Read requests and media streaming never renew the deadline (#728)."""
+    batch_id, image_id, item_id = await create_ready_item(
+        authenticated_bulk_client, bulk_app, helper_vlm, math_ingestion_vlm
+    )
+    seeded = await _seed_known_deadline(bulk_app, batch_id, seconds=3600)
+
+    assert (
+        await authenticated_bulk_client.get(
+            f"/api/v1/ingestion-batches/{batch_id}"
+        )
+    ).status_code == 200
+    assert (
+        await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+    ).status_code == 200
+    assert (
+        await authenticated_bulk_client.get(
+            f"/api/v1/ingestion-batches/{batch_id}/images/{image_id}/source"
+        )
+    ).status_code == 200
+    assert (
+        await authenticated_bulk_client.get(
+            f"/api/v1/ingestion-batches/{batch_id}/items/{item_id}/crop"
+        )
+    ).status_code == 200
+
+    assert (await _stored_deadline(bulk_app, batch_id)) == seeded
+
+
+@pytest.mark.asyncio
+async def test_completed_submit_replay_does_not_extend_expiry(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+    helper_vlm: FakeHelperVLMClient,
+    math_ingestion_vlm: FakeIngestionVLMClient,
+) -> None:
+    """The terminal replay response stays fixed-deadline (#728)."""
+    batch_id, _image_id, _item_id = await create_ready_item_with_draft(
+        authenticated_bulk_client, bulk_app, helper_vlm, math_ingestion_vlm
+    )
+    first = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/submit"
+    )
+    assert first.json()["submitSummary"]["status"] == "completed"
+
+    stored = await bulk_app.state.fake_database["ingestion_batches"].find_one(
+        {"_id": ObjectId(batch_id)}
+    )
+    deadline_after_submit = stored["expiresAt"]
+
+    replay = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/submit"
+    )
+    assert replay.status_code == 200
+    assert replay.json()["submitSummary"]["status"] == "completed"
+    assert (await _stored_deadline(bulk_app, batch_id)) == deadline_after_submit
+
+
+@pytest.mark.asyncio
+async def test_partial_submit_slides_batch_expiry(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+    helper_vlm: FakeHelperVLMClient,
+    math_ingestion_vlm: FakeIngestionVLMClient,
+) -> None:
+    """A non-terminal submit renews before dispatch (#728)."""
+    batch_id, item_ids = await create_two_ready_items(
+        authenticated_bulk_client, bulk_app, helper_vlm, math_ingestion_vlm
+    )
+    await authenticated_bulk_client.patch(
+        f"/api/v1/ingestion-batches/{batch_id}/items/{item_ids[0]}",
+        json={"correctAnswer": "A"},
+    )
+    # The batch stayed active with an earlier deadline; submit must renew.
+    seeded = await _seed_known_deadline(bulk_app, batch_id)
+
+    response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/submit"
+    )
+    assert response.status_code == 200
+    assert response.json()["submitSummary"]["status"] == "active"
+    assert (await _stored_deadline(bulk_app, batch_id)) > seeded
