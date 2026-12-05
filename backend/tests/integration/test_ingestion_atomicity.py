@@ -261,6 +261,40 @@ async def test_harness_uses_real_mongo_not_fake(
 
 
 @pytest.mark.asyncio
+async def test_single_active_batch_indexes_supersede_and_newest_first_active(
+    real_database: Any, user_id: ObjectId, settings: Settings
+) -> None:
+    """#726 on real Mongo: index creation, superseding writes, newest-first /active."""
+    await ingestion_repository.ensure_batch_indexes(real_database)
+
+    first = await create_batch(real_database, user_id, settings, now=NOW)
+    second = await create_batch(real_database, user_id, settings, now=NOW + timedelta(seconds=1))
+
+    # create_batch superseded the first batch (EXPIRED, not DELETED, so S3
+    # media remains cleanable), and /active resolves the newest one.
+    first_loaded = await get_batch(real_database, first["_id"], user_id)
+    assert first_loaded is not None
+    assert first_loaded["status"] == "expired"
+    assert first_loaded["closedReason"] == "superseded"
+
+    active = await ingestion_repository.get_active_batch_for_user(
+        real_database, user_id, now=NOW + timedelta(seconds=2)
+    )
+    assert active is not None
+    assert active["_id"] == second["_id"]
+
+    # Legacy duplicate: force both back to active; the newest still wins.
+    await real_database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": first["_id"]}, {"$set": {"status": "active"}}
+    )
+    active = await ingestion_repository.get_active_batch_for_user(
+        real_database, user_id, now=NOW + timedelta(seconds=2)
+    )
+    assert active is not None
+    assert active["_id"] == second["_id"]
+
+
+@pytest.mark.asyncio
 async def test_concurrent_distinct_item_draft_updates_both_survive(
     real_database: Any,
     user_id: ObjectId,

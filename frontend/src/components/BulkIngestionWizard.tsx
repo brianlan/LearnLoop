@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "@/api/client";
 import {
+  abandonBatch,
   commitImage,
   createBatch,
   deleteBatchItem,
@@ -242,15 +243,26 @@ export function BulkIngestionWizard({
 
   // "Start a new batch" returns to a fresh upload step so the mode selector
   // is shown before the next batch is created (mode always precedes
-  // creation and defaults back to Original).
-  const handleStartNewBatch = useCallback(() => {
+  // creation and defaults back to Original). An active batch is closed on
+  // the backend first (#726) so it can never shadow the next one on reload.
+  const handleStartNewBatch = useCallback(async () => {
+    setError("");
+    setUploadError("");
+    if (batch?.status === "active") {
+      try {
+        await abandonBatch(batch.id);
+      } catch (err) {
+        setError(
+          err instanceof Error ? err.message : "Failed to close the previous batch",
+        );
+        return;
+      }
+    }
     latestBatchRef.current = null;
     setBatch(null);
     setStep("upload");
     setMode("original");
-    setError("");
-    setUploadError("");
-  }, []);
+  }, [batch]);
 
   const handleUploadFiles = useCallback(
     async (files: FileList | null) => {

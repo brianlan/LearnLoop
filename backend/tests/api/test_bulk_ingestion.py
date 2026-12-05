@@ -378,6 +378,128 @@ async def test_get_active_batch_returns_404_when_no_batch_exists(
 
 
 @pytest.mark.asyncio
+async def test_abandon_batch_closes_active_batch_and_is_idempotent(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    create_response = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+
+    response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/abandon"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["batch"]["status"] == "expired"
+    database: FakeDatabase = bulk_app.state.fake_database
+    stored = await database["ingestion_batches"].find_one({"_id": ObjectId(batch_id)})
+    assert stored is not None
+    assert stored["status"] == "expired"
+    assert stored["closedReason"] == "abandoned"
+
+    # No active batch remains, and re-abandoning is idempotent.
+    active = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+    assert active.status_code == 404
+    repeat = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/abandon"
+    )
+    assert repeat.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_abandon_batch_enforces_ownership(
+    bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    await register_and_login(bulk_client, bulk_app, username="owner")
+    create_response = await bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+
+    await register_and_login(bulk_client, bulk_app, username="other")
+    response = await bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/abandon"
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_abandon_batch_requires_authentication(
+    bulk_client: AsyncClient,
+) -> None:
+    response = await bulk_client.post(
+        f"/api/v1/ingestion-batches/{ObjectId()}/abandon"
+    )
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "UNAUTHENTICATED"
+
+
+@pytest.mark.asyncio
+async def test_create_batch_supersedes_previous_active_batch(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    first = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    first_id = first.json()["batch"]["id"]
+
+    second = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    second_id = second.json()["batch"]["id"]
+
+    active = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+    assert active.status_code == 200
+    assert active.json()["batch"]["id"] == second_id
+
+    database: FakeDatabase = bulk_app.state.fake_database
+    stored = await database["ingestion_batches"].find_one({"_id": ObjectId(first_id)})
+    assert stored is not None
+    assert stored["status"] == "expired"
+    assert stored["closedReason"] == "superseded"
+
+
+@pytest.mark.asyncio
+async def test_zero_box_commit_then_abandon_then_create_returns_new_batch(
+    authenticated_bulk_client: AsyncClient,
+    helper_vlm: FakeHelperVLMClient,
+) -> None:
+    # The stuck-batch scenario (#726): committing an image with 0 boxes leaves
+    # the wizard at "complete" while the backend batch stays active.
+    batch_id, image_id = await create_batch_with_image(authenticated_bulk_client)
+    helper_vlm.responses.append(
+        make_detection_result(subject="math", boxes=[ProblemBox(x=0, y=0, width=1, height=1)])
+    )
+    detect = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images/{image_id}/detect"
+    )
+    assert detect.status_code == 200
+
+    # Edit down to zero boxes and commit.
+    save = await authenticated_bulk_client.patch(
+        f"/api/v1/ingestion-batches/{batch_id}/images/{image_id}",
+        json={"boxes": [], "subject": "math"},
+    )
+    assert save.status_code == 200
+    commit = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images/{image_id}/commit"
+    )
+    assert commit.status_code == 200
+    assert commit.json()["batch"]["items"] == []
+
+    abandon = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/abandon"
+    )
+    assert abandon.status_code == 200
+
+    created = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    new_id = created.json()["batch"]["id"]
+
+    active = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+    assert active.status_code == 200
+    assert active.json()["batch"]["id"] == new_id
+
+
+@pytest.mark.asyncio
 async def test_upload_valid_images_returns_batch_with_image_metadata(
     authenticated_bulk_client: AsyncClient,
     bulk_app: FastAPI,

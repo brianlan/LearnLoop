@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   getActiveBatch: vi.fn<() => Promise<BatchResponse>>(),
   getBatch: vi.fn<() => Promise<BatchResponse>>(),
   createBatch: vi.fn<() => Promise<BatchResponse>>(),
+  abandonBatch: vi.fn<() => Promise<BatchResponse>>(),
   uploadBatchImages: vi.fn<() => Promise<BatchResponse>>(),
   detectImageBoxes: vi.fn<() => Promise<BatchResponse>>(),
   saveImageBoxes: vi.fn<() => Promise<BatchResponse>>(),
@@ -25,6 +26,7 @@ vi.mock("@/api/bulkIngestion", () => ({
   getActiveBatch: mocks.getActiveBatch,
   getBatch: mocks.getBatch,
   createBatch: mocks.createBatch,
+  abandonBatch: mocks.abandonBatch,
   uploadBatchImages: mocks.uploadBatchImages,
   detectImageBoxes: mocks.detectImageBoxes,
   saveImageBoxes: mocks.saveImageBoxes,
@@ -2064,5 +2066,85 @@ describe("BulkIngestionWizard", () => {
     await waitFor(() => {
       expect(screen.getByTestId("bulk-wizard-upload-input")).toBeInTheDocument();
     });
+  });
+
+  it("abandons an active batch on the backend when starting a new batch", async () => {
+    // Active batch whose items are all done: deriveStep says "complete"
+    // while MongoDB still says active (#726).
+    mocks.getActiveBatch.mockResolvedValue({
+      batch: makeBatch({
+        status: "active",
+        ingestionMode: "original",
+        images: [committedImage()],
+        items: [submittedItem()],
+      }),
+    });
+    mocks.abandonBatch.mockResolvedValue({
+      batch: makeBatch({ status: "expired" }),
+    });
+
+    render(<BulkIngestionWizard />);
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-complete")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("bulk-wizard-start-new"));
+
+    await waitFor(() => {
+      expect(mocks.abandonBatch).toHaveBeenCalledTimes(1);
+      expect(mocks.abandonBatch).toHaveBeenCalledWith("batch-1");
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-mode-original")).toBeInTheDocument();
+    });
+  });
+
+  it("keeps the completed view and surfaces the error when abandoning fails", async () => {
+    mocks.getActiveBatch.mockResolvedValue({
+      batch: makeBatch({
+        status: "active",
+        ingestionMode: "original",
+        images: [committedImage()],
+        items: [submittedItem()],
+      }),
+    });
+    mocks.abandonBatch.mockRejectedValue(
+      new ApiError("close failed", 500, "INTERNAL_ERROR"),
+    );
+
+    render(<BulkIngestionWizard />);
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-complete")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("bulk-wizard-start-new"));
+
+    await waitFor(() => {
+      expect(screen.getByText("close failed")).toBeInTheDocument();
+    });
+    // State is not wiped: no reset to the mode-selection step, so the
+    // orphaned batch cannot be silently replaced.
+    expect(screen.queryByTestId("bulk-wizard-mode-original")).not.toBeInTheDocument();
+    expect(mocks.createBatch).not.toHaveBeenCalled();
+  });
+
+  it("skips abandoning when the batch is already closed", async () => {
+    mocks.getActiveBatch.mockResolvedValue({
+      batch: makeBatch({
+        status: "expired",
+      }),
+    });
+
+    render(<BulkIngestionWizard />);
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-expired")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Start a new batch" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-mode-original")).toBeInTheDocument();
+    });
+    expect(mocks.abandonBatch).not.toHaveBeenCalled();
   });
 });

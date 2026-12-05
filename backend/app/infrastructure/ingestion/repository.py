@@ -5,7 +5,7 @@ from typing import Any
 from uuid import uuid4
 
 from bson import ObjectId
-from pymongo import ASCENDING, ReturnDocument
+from pymongo import ASCENDING, DESCENDING, ReturnDocument
 
 from app.domain.ingestion import BatchState, ImageState, ItemState
 from app.domain.ingestion.variation import is_execution_only_failure
@@ -37,6 +37,11 @@ BATCH_INDEXES = [
     {
         "keys": [("userId", ASCENDING), ("status", ASCENDING), ("expiresAt", ASCENDING)],
         "name": "batch_user_status_expiry",
+    },
+    {
+        # Newest-first active-batch resolution for /active (#726).
+        "keys": [("userId", ASCENDING), ("status", ASCENDING), ("updatedAt", DESCENDING)],
+        "name": "batch_user_status_updated",
     },
     {
         "keys": [("status", ASCENDING), ("expiresAt", ASCENDING)],
@@ -126,6 +131,47 @@ _ITEM_ACTIONABLE_PREDICATE = {
 }
 
 
+async def supersede_active_batches_for_user(
+    database: Any,
+    user_id: Any,
+    *,
+    closed_reason: str,
+    now: datetime | None = None,
+) -> int:
+    """Close every current active batch for a user (single-active-batch #726).
+
+    Superseded batches become EXPIRED — not DELETED — so ``find_cleanup_candidates``
+    still cleans their temporary S3 media; ``closedReason`` lets downstream
+    expiration UX distinguish explicit closure from genuine inactivity expiry.
+    Per-document ``update_one`` (not ``update_many``) so the ``revision`` bump
+    works identically against ``FakeCollection``, which only applies ``$set``.
+    """
+    current = now or _now()
+    superseded = 0
+    query: dict[str, Any] = {
+        "userId": user_id,
+        "status": BatchState.ACTIVE.value,
+    }
+    for batch in await _collection(database).find(query).to_list(length=None):
+        result = await _collection(database).update_one(
+            {
+                "_id": batch["_id"],
+                "status": BatchState.ACTIVE.value,
+            },
+            {
+                "$set": {
+                    "status": BatchState.EXPIRED.value,
+                    "closedReason": closed_reason,
+                    "updatedAt": current,
+                },
+                "$inc": {"revision": 1},
+            },
+        )
+        if result.matched_count == 1:
+            superseded += 1
+    return superseded
+
+
 async def create_batch(
     database: Any,
     user_id: Any,
@@ -137,6 +183,14 @@ async def create_batch(
     current = now or _now()
     ttl_seconds = settings.bulk_ingestion_batch_ttl_seconds
     batch_id = ObjectId()
+    # Single active batch per user: supersede prior active batches before the
+    # insert so a stale batch can never shadow the new one on reload.
+    await supersede_active_batches_for_user(
+        database,
+        user_id,
+        closed_reason="superseded",
+        now=current,
+    )
     document = build_batch_document(
         batch_id=batch_id,
         user_id=user_id,
@@ -170,8 +224,45 @@ async def get_active_batch_for_user(
             "userId": user_id,
             "status": BatchState.ACTIVE.value,
             "expiresAt": {"$gt": current},
-        }
+        },
+        # Newest-first: legacy duplicates (pre-#726) resolve to the most
+        # recently touched batch instead of natural-order oldest.
+        sort=[("updatedAt", DESCENDING), ("createdAt", DESCENDING)],
     )
+
+
+async def abandon_batch(
+    database: Any,
+    batch_id: str | ObjectId,
+    user_id: Any,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Explicitly close one owned active batch ("Start a new batch", #726).
+
+    Idempotent: an already-closed (abandoned/completed/expired) owned batch is
+    a no-op; a missing or foreign batch raises the ``ValueError`` contract.
+    """
+    current = now or _now()
+    result = await _collection(database).update_one(
+        {
+            "_id": _object_id(batch_id),
+            "userId": user_id,
+            "status": BatchState.ACTIVE.value,
+        },
+        {
+            "$set": {
+                "status": BatchState.EXPIRED.value,
+                "closedReason": "abandoned",
+                "updatedAt": current,
+            },
+            "$inc": {"revision": 1},
+        },
+    )
+    if result.matched_count == 0:
+        batch = await get_batch(database, batch_id, user_id)
+        if batch is None:
+            raise ValueError("Batch not found")
 
 
 # Bound for optimistic-concurrency retries (guarded read-compute-write
@@ -838,6 +929,60 @@ async def update_item_draft(
     return None
 
 
+async def _complete_batch_if_no_work_remains(
+    database: Any,
+    batch_id: str | ObjectId,
+    user_id: Any,
+    *,
+    now: datetime,
+) -> bool:
+    """Complete an active batch after item deletion when nothing is left to do.
+
+    Deleting the last unsubmitted item (with no pending images) leaves
+    ``deriveStep`` at "complete" while MongoDB still says active, so reload
+    resumes a finished batch. Requires >=1 submitted item: an empty or
+    all-deleted batch stays active so ``undo_item_deletion`` keeps working
+    (the wizard closes it via /abandon instead).
+    """
+    collection = _collection(database)
+    for _ in range(_MAX_OCC_ATTEMPTS):
+        batch = await _load_batch_for_update(database, batch_id, user_id)
+        if batch.get("status") != BatchState.ACTIVE.value:
+            return False
+        if any(
+            image.get("status") not in {ImageState.COMMITTED.value, ImageState.DELETED.value}
+            for image in batch.get("images", [])
+        ):
+            return False
+        has_submitted = False
+        all_done = True
+        for item in batch.get("items", []):
+            status = item.get("status")
+            if status == ItemState.DELETED.value:
+                continue
+            if status == ItemState.SUBMITTED.value:
+                has_submitted = True
+            else:
+                all_done = False
+        if not (has_submitted and all_done):
+            return False
+        result = await collection.update_one(
+            {
+                "_id": _object_id(batch_id),
+                "userId": user_id,
+                "status": BatchState.ACTIVE.value,
+                **_revision_guard(batch),
+            },
+            {
+                "$set": {"status": BatchState.COMPLETED.value, "updatedAt": now},
+                "$inc": {"revision": 1},
+            },
+        )
+        if result.matched_count == 1:
+            return True
+    raise RuntimeError("_complete_batch_if_no_work_remains lost too many races")
+
+
 async def mark_item_deleted(
     database: Any,
     batch_id: str | ObjectId,
@@ -893,6 +1038,7 @@ async def mark_item_deleted(
             },
         )
         if result is not None:
+            await _complete_batch_if_no_work_remains(database, batch_id, user_id, now=now)
             return True
 
     final = await _load_batch_for_update(database, batch_id, user_id)

@@ -128,6 +128,50 @@ async def test_get_active_batch_for_user_ignores_expired(
 
 
 @pytest.mark.asyncio
+async def test_get_active_batch_for_user_returns_newest_when_multiple_active(
+    database: FakeDatabase,
+    user_id: ObjectId,
+    settings: Settings,
+) -> None:
+    # Legacy duplicates (#726): force the older batch back to active so the
+    # sort (updatedAt desc, createdAt desc) decides which one is returned.
+    first = await create_batch(database, user_id, settings, now=NOW)
+    second = await create_batch(database, user_id, settings, now=NOW + timedelta(seconds=5))
+    await database["ingestion_batches"].update_one(
+        {"_id": first["_id"]},
+        {"$set": {"status": BatchState.ACTIVE.value}},
+    )
+
+    active = await get_active_batch_for_user(database, user_id, now=NOW + timedelta(seconds=10))
+
+    assert active is not None
+    assert active["_id"] == second["_id"]
+
+
+@pytest.mark.asyncio
+async def test_create_batch_supersedes_prior_active_batches(
+    database: FakeDatabase,
+    user_id: ObjectId,
+    settings: Settings,
+) -> None:
+    superseded_at = NOW + timedelta(seconds=5)
+    first = await create_batch(database, user_id, settings, now=NOW)
+    second = await create_batch(database, user_id, settings, now=superseded_at)
+
+    loaded = await get_batch(database, first["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.EXPIRED.value
+    assert loaded["closedReason"] == "superseded"
+    assert loaded["updatedAt"] == superseded_at
+
+    # EXPIRED (not DELETED) so find_cleanup_candidates still cleans S3 media.
+    candidates = await find_cleanup_candidates(database, now=superseded_at)
+    candidate_ids = {candidate["_id"] for candidate in candidates}
+    assert first["_id"] in candidate_ids
+    assert second["_id"] not in candidate_ids
+
+
+@pytest.mark.asyncio
 async def test_add_source_image_round_trips(
     database: FakeDatabase,
     user_id: ObjectId,
@@ -853,6 +897,71 @@ async def test_mark_item_deleted_saves_previous_status_and_is_idempotent(
     loaded = await get_batch(database, batch["_id"], user_id)
     item = next(i for i in loaded["items"] if i["itemId"] == item_id)
     assert item["deletedAt"] == NOW  # unchanged
+
+
+async def _batch_with_two_items(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    batch, image = await _batch_with_image(database, user_id, settings)
+    items = await add_items_for_image(
+        database, batch["_id"], user_id, image["imageId"], item_count=2, starting_order=0, now=NOW
+    )
+    return batch, image, items
+
+
+@pytest.mark.asyncio
+async def test_mark_item_deleted_completes_batch_when_last_unsubmitted_deleted(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch, image, items = await _batch_with_two_items(database, user_id, settings)
+    marked = [
+        {**item, "status": ItemState.SUBMITTED.value} if i == 0 else item
+        for i, item in enumerate(items)
+    ]
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"items": marked}},
+    )
+
+    assert await mark_item_deleted(database, batch["_id"], user_id, items[1]["itemId"], now=NOW) is True
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.COMPLETED.value
+
+
+@pytest.mark.asyncio
+async def test_mark_item_deleted_keeps_batch_active_when_no_submitted_items(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    # 0 submitted items: staying active preserves undo_item_deletion (#726).
+    batch, image, items = await _batch_with_two_items(database, user_id, settings)
+
+    assert await mark_item_deleted(database, batch["_id"], user_id, items[0]["itemId"], now=NOW) is True
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.ACTIVE.value
+
+
+@pytest.mark.asyncio
+async def test_mark_item_deleted_keeps_batch_active_while_images_pending(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch, image, items = await _batch_with_two_items(database, user_id, settings)
+    marked = [
+        {**item, "status": ItemState.SUBMITTED.value} if i == 0 else item
+        for i, item in enumerate(items)
+    ]
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"items": marked}},
+    )
+    # A second, not-yet-committed image means work remains (#726).
+    await add_source_image(database, batch["_id"], user_id, _source_image(), order=1, now=NOW)
+
+    assert await mark_item_deleted(database, batch["_id"], user_id, items[1]["itemId"], now=NOW) is True
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.ACTIVE.value
 
 
 @pytest.mark.asyncio

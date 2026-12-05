@@ -29,6 +29,7 @@ from app.infrastructure.ingestion.documents import build_source_image
 from app.infrastructure.ingestion.image_size import get_image_size
 from app.infrastructure.ingestion.pdf import PdfRenderError, render_pdf_pages
 from app.infrastructure.ingestion.repository import (
+    abandon_batch as abandon_batch_repo,
     add_source_image,
     commit_image_boxes,
     complete_variant_batch_if_all_submitted,
@@ -267,6 +268,26 @@ async def get_active_batch(
     if batch is None:
         raise ApiError(404, "NOT_FOUND", "No active batch found")
     return BatchResponse(**serialize_batch(batch))
+
+
+@router.post("/{batch_id}/abandon", response_model=BatchResponse)
+async def abandon_batch(
+    batch_id: str,
+    database: DatabaseDependency,
+    user: CurrentUserDependency,
+) -> BatchResponse:
+    """Explicitly close the current batch ("Start a new batch", #726).
+
+    Idempotent for already-closed owned batches; ownership via the read
+    guard returns 404 for other users' batches.
+    """
+    await _load_owned_batch_for_read(database, batch_id, user["_id"])
+    await abandon_batch_repo(database, batch_id, user["_id"], now=datetime.now(UTC))
+
+    updated_batch = await get_batch(database, batch_id, user["_id"])
+    if updated_batch is None:
+        raise ApiError(404, "NOT_FOUND", "Batch not found")
+    return BatchResponse(**serialize_batch(updated_batch))
 
 
 @router.post("/{batch_id}/images", response_model=BatchResponse, status_code=201)

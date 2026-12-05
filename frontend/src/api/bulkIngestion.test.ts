@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
+  abandonBatch,
   commitImage,
   createBatch,
   deleteBatchItem,
@@ -101,6 +102,31 @@ describe("bulk ingestion API client", () => {
       expect(mockFetch).toHaveBeenCalledWith("/api/v1/ingestion-batches/active", {
         credentials: "include",
       });
+      expect(result).toEqual(response);
+    });
+  });
+
+  describe("abandonBatch", () => {
+    it("posts to the abandon endpoint", async () => {
+      const response = makeBatchResponse("batch-2");
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve(response),
+      });
+      vi.stubGlobal("fetch", mockFetch);
+
+      const result = await abandonBatch("batch-2");
+
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(mockFetch).toHaveBeenCalledWith(
+        "/api/v1/ingestion-batches/batch-2/abandon",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: undefined,
+        },
+      );
       expect(result).toEqual(response);
     });
   });

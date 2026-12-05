@@ -484,6 +484,72 @@ test.describe("Bulk ingestion E2E", () => {
     await page.reload();
     await submitBatchAndVerifyCount(page, 1);
   });
+
+  test("start-new abandons a stuck batch and reload resumes the new batch", async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(60000);
+
+    const session = await createSession(request);
+    await addAuthenticatedSession(page, session);
+
+    await uploadImages(page, ["problem-a.png"]);
+    const imageCards = page.locator('[data-testid^="bulk-detect-image-"]');
+    const imageId = (await imageCards.first().getAttribute("data-testid"))!.replace(
+      "bulk-detect-image-",
+      "",
+    );
+
+    await page.getByTestId(`bulk-detect-run-${imageId}`).click();
+    await expect(
+      page.getByTestId(`bulk-detect-status-${imageId}`),
+      "detect image",
+    ).toHaveText("Review boxes", { timeout: 15000 });
+
+    // Commit 0 boxes: delete every detected box, save, then commit. The
+    // wizard lands on "All items submitted" while the backend batch stays
+    // active (#726).
+    const deleteBox = page.locator('[data-testid^="delete-box-"]');
+    while ((await deleteBox.count()) > 0) {
+      await deleteBox.first().click();
+      await page.waitForTimeout(100);
+    }
+    await page.getByTestId(`bulk-detect-save-${imageId}`).click();
+    await page.getByTestId(`bulk-detect-commit-${imageId}`).click();
+
+    const stuckBatchId = await getActiveBatchId(request, session);
+    await expect(page.getByTestId("bulk-wizard-complete")).toBeVisible();
+
+    // Start a new batch closes the stuck batch on the backend before the
+    // next one is created.
+    await page.getByTestId("bulk-wizard-start-new").click();
+    await expect(page.getByTestId("bulk-wizard-create-batch")).toBeVisible();
+    await page.getByTestId("bulk-wizard-create-batch").click();
+    await waitForStep(page, "upload");
+    await page
+      .getByTestId("bulk-wizard-upload-input")
+      .setInputFiles([fixture("problem-a.png")]);
+    await waitForStep(page, "detect");
+
+    // Reload and /ingest re-entry resume the new batch, never the abandoned one.
+    await page.reload();
+    await waitForStep(page, "detect");
+    await page.goto("/practice");
+    await page.goto("/ingest");
+    await waitForStep(page, "detect");
+
+    const activeBatchId = await getActiveBatchId(request, session);
+    expect(activeBatchId).not.toBe(stuckBatchId);
+
+    const oldBatch = await request.get(
+      `${API_BASE}/ingestion-batches/${stuckBatchId}`,
+      { headers: { Cookie: session.cookieHeader } },
+    );
+    await expect(oldBatch, "fetch abandoned batch").toBeOK();
+    const oldPayload = await oldBatch.json();
+    expect(oldPayload.batch.status).toBe("expired");
+  });
 });
 
 type VariantRole = "generator" | "validator-1" | "validator-2" | "helper";

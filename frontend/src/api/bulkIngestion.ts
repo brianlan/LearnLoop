@@ -19,6 +19,15 @@ export async function getActiveBatch(): Promise<BatchResponse> {
   return api.get<BatchResponse>("/ingestion-batches/active");
 }
 
+// Explicitly close the current batch so "Start a new batch" never leaves an
+// orphaned active batch behind (#726).
+export async function abandonBatch(batchId: string): Promise<BatchResponse> {
+  return api.post<BatchResponse>(
+    `/ingestion-batches/${batchId}/abandon`,
+    undefined,
+  );
+}
+
 export async function getBatch(batchId: string): Promise<BatchResponse> {
   return api.get<BatchResponse>(`/ingestion-batches/${batchId}`);
 }
