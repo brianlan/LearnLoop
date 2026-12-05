@@ -5876,6 +5876,9 @@ async def test_active_read_returns_404_when_recovered_batch_was_superseded(
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "NOT_FOUND"
+    # A close during recovery is intentional closure, not inactivity: the
+    # 404 must stay plain so the wizard shows no expiration notice (#728).
+    assert "details" not in response.json()["error"]
     stale = await database["ingestion_batches"].find_one(
         {"_id": ObjectId(stale_batch_id)}
     )
