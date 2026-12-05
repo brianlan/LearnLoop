@@ -47,6 +47,9 @@ export interface BulkUploadStepProps {
   onModeChange: (mode: IngestionMode) => void;
   onCreateBatch: () => void;
   onUpload: (files: FileList | null) => void;
+  /** The user's most recent unfinished batch expired by inactivity (#728). */
+  expiredNotice?: boolean;
+  onDismissExpiredNotice?: () => void;
 }
 
 export function BulkUploadStep({
@@ -57,12 +60,38 @@ export function BulkUploadStep({
   onModeChange,
   onCreateBatch,
   onUpload,
+  expiredNotice = false,
+  onDismissExpiredNotice,
 }: BulkUploadStepProps) {
   const inputRef = useRef<HTMLInputElement>(null);
 
   return (
     <div data-testid="bulk-wizard-upload-step">
       <h2>Upload images or PDFs</h2>
+      {expiredNotice && (
+        <div
+          data-testid="bulk-upload-expired-notice"
+          style={{
+            marginBottom: "16px",
+            padding: "12px",
+            border: "1px solid var(--color-warning, #d97706)",
+            borderRadius: "8px",
+          }}
+        >
+          Your previous unfinished batch expired. Create a new batch to start
+          again.
+          {onDismissExpiredNotice && (
+            <button
+              type="button"
+              data-testid="bulk-upload-expired-notice-dismiss"
+              onClick={onDismissExpiredNotice}
+              style={{ marginLeft: "12px" }}
+            >
+              Dismiss
+            </button>
+          )}
+        </div>
+      )}
       {error && (
         <div
           data-testid="bulk-upload-error"

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
+from datetime import datetime, timezone
 from typing import Any, cast
 
 from bson import ObjectId
@@ -549,17 +550,28 @@ def _operators_match(candidates: list[Any], value: dict[str, Any]) -> bool:
                         break
             if not matched:
                 return False
-        elif op == "$gt":
-            if not any(c is not None and c > op_val for c in candidates):
-                return False
-        elif op == "$gte":
-            if not any(c is not None and c >= op_val for c in candidates):
-                return False
-        elif op == "$lt":
-            if not any(c is not None and c < op_val for c in candidates):
-                return False
-        elif op == "$lte":
-            if not any(c is not None and c <= op_val for c in candidates):
+        elif op in {"$gt", "$gte", "$lt", "$lte"}:
+            # Mongo compares date instants server-side; mirror that by
+            # normalizing naive-UTC BSON decodes before comparing (#728).
+            if isinstance(op_val, datetime):
+                candidates = [
+                    c.replace(tzinfo=timezone.utc)
+                    if isinstance(c, datetime) and c.tzinfo is None
+                    else c
+                    for c in candidates
+                ]
+                if op_val.tzinfo is None:
+                    op_val = op_val.replace(tzinfo=timezone.utc)
+            if op == "$gt":
+                if not any(c is not None and c > op_val for c in candidates):
+                    return False
+            elif op == "$gte":
+                if not any(c is not None and c >= op_val for c in candidates):
+                    return False
+            elif op == "$lt":
+                if not any(c is not None and c < op_val for c in candidates):
+                    return False
+            elif not any(c is not None and c <= op_val for c in candidates):
                 return False
         else:
             return False

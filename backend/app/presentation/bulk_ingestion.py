@@ -40,8 +40,10 @@ from app.infrastructure.ingestion.repository import (
     create_batch as create_batch_repo,
     delete_batch_image,
     edit_variation_candidate,
+    extend_batch_expiry,
     get_active_batch_for_user,
     get_batch,
+    get_latest_expired_unfinished_batch_for_user,
     is_batch_expired,
     is_detection_lease_valid,
     mark_item_deleted,
@@ -95,6 +97,7 @@ from app.presentation.bulk_serialization import (
     serialize_batch,
 )
 from app.presentation.errors import ApiError
+from app.presentation.schemas import ensure_utc
 from app.presentation.helpers import (
     guess_upload_extension,
     normalize_tags,
@@ -198,16 +201,37 @@ async def _load_owned_batch(
     database: Any,
     batch_id: str,
     user_id: Any,
+    settings: Settings,
+    *,
+    extend_expiry: bool = True,
 ) -> Document:
     parse_object_id(batch_id, resource_name="Batch")
     batch = await get_batch(database, batch_id, user_id)
     if batch is None:
         raise ApiError(404, "NOT_FOUND", "Batch not found")
-    if is_batch_expired(batch):
+    # One captured activity time drives both admission and renewal so a
+    # request admitted at the boundary cannot miss its renewal (#728).
+    now = datetime.now(UTC)
+    if is_batch_expired(batch, now=now):
         raise ApiError(409, "BATCH_EXPIRED", "Batch has expired")
     if batch["status"] != BatchState.ACTIVE.value:
         raise ApiError(409, "INVALID_BATCH_STATE", "Batch is not active")
-    return await _recover_stale_detections(database, batch, batch_id, user_id)
+    # Interrupted detections recover as part of the mutation (#727); the
+    # request then slides the TTL (#728) with the captured activity time.
+    batch = await _recover_stale_detections(database, batch, batch_id, user_id)
+    if extend_expiry:
+        # Interactive mutations slide the TTL forward (#728) using the
+        # request's configured TTL — the same SettingsDependency seam as
+        # Create, so overrides apply. The loader has already rejected
+        # expired batches, and the guarded write never revives one.
+        await extend_batch_expiry(
+            database,
+            batch_id,
+            user_id,
+            now=now,
+            ttl_seconds=settings.bulk_ingestion_batch_ttl_seconds,
+        )
+    return batch
 
 
 async def _load_owned_batch_for_read(
@@ -341,19 +365,40 @@ async def get_active_batch(
     user: CurrentUserDependency,
 ) -> BatchResponse:
     batch = await get_active_batch_for_user(database, user["_id"])
+    if batch is not None:
+        now = datetime.now(UTC)
+        if not _has_stale_detecting_image(batch, now):
+            return BatchResponse(**serialize_batch(batch))
+        # Detail reads and the active read share the lease-expiry rule, so an
+        # interrupted detection recovers no matter which read finds it (#727).
+        # The batch may have been closed concurrently while recovering; reselect
+        # through the active query instead of trusting a by-ID reread so a
+        # superseded batch is never served here (#726/#727).
+        await recover_stale_image_detections(database, batch["_id"], user["_id"], now=now)
+        batch = await get_active_batch_for_user(database, user["_id"])
     if batch is None:
-        raise ApiError(404, "NOT_FOUND", "No active batch found")
-    now = datetime.now(UTC)
-    if not _has_stale_detecting_image(batch, now):
-        return BatchResponse(**serialize_batch(batch))
-    # Detail reads and the active read share the lease-expiry rule, so an
-    # interrupted detection recovers no matter which read finds it (#727).
-    # The batch may have been closed concurrently while recovering; reselect
-    # through the active query instead of trusting a by-ID reread so a
-    # superseded batch is never served here (#726/#727).
-    await recover_stale_image_detections(database, batch["_id"], user["_id"], now=now)
-    batch = await get_active_batch_for_user(database, user["_id"])
-    if batch is None:
+        # Either miss — the first lookup or the reselect after recovery — goes
+        # through the same expiry classifier (#728): a most-recent unfinished
+        # batch that expired by inactivity adds machine-readable details so the
+        # wizard can show an expiration notice; an explicitly closed batch
+        # keeps the plain backward-compatible 404.
+        latest = await get_latest_expired_unfinished_batch_for_user(
+            database, user["_id"], now=datetime.now(UTC)
+        )
+        if latest is not None:
+            # BSON-decoded naive UTC gets an explicit UTC offset for output.
+            expired_at = ensure_utc(latest.get("expiresAt"))
+            raise ApiError(
+                404,
+                "NOT_FOUND",
+                "No active batch found",
+                details={
+                    "reason": "BATCH_EXPIRED",
+                    "expiredAt": (
+                        expired_at.isoformat() if expired_at is not None else None
+                    ),
+                },
+            )
         raise ApiError(404, "NOT_FOUND", "No active batch found")
     return BatchResponse(**serialize_batch(batch))
 
@@ -395,7 +440,7 @@ async def upload_batch_images(
     settings: SettingsDependency,
     s3_storage: StorageDependency,
 ) -> BatchResponse:
-    batch = await _load_owned_batch(database, batch_id, user["_id"])
+    batch = await _load_owned_batch(database, batch_id, user["_id"], settings)
 
     if not images:
         raise ApiError(400, "INVALID_IMAGE", "No images provided")
@@ -467,11 +512,11 @@ async def detect_image_boxes(
     image_id: str,
     database: DatabaseDependency,
     user: CurrentUserDependency,
+    settings: SettingsDependency,
     s3_storage: StorageDependency,
     vlm: HelperVLMDependency,
-    settings: SettingsDependency,
 ) -> BatchResponse:
-    batch = await _load_owned_batch(database, batch_id, user["_id"])
+    batch = await _load_owned_batch(database, batch_id, user["_id"], settings)
     image = _find_image_or_404(batch, image_id)
 
     current_state = ImageState(image["status"])
@@ -597,8 +642,9 @@ async def save_image_boxes(
     request: SaveBoxesRequest,
     database: DatabaseDependency,
     user: CurrentUserDependency,
+    settings: SettingsDependency,
 ) -> BatchResponse:
-    batch = await _load_owned_batch(database, batch_id, user["_id"])
+    batch = await _load_owned_batch(database, batch_id, user["_id"], settings)
     image = _find_image_or_404(batch, image_id)
 
     if image["status"] == ImageState.COMMITTED.value:
@@ -638,8 +684,9 @@ async def delete_image(
     image_id: str,
     database: DatabaseDependency,
     user: CurrentUserDependency,
+    settings: SettingsDependency,
 ) -> BatchResponse:
-    await _load_owned_batch(database, batch_id, user["_id"])
+    await _load_owned_batch(database, batch_id, user["_id"], settings)
     await delete_batch_image(
         database,
         batch_id,
@@ -659,8 +706,9 @@ async def commit_image(
     image_id: str,
     database: DatabaseDependency,
     user: CurrentUserDependency,
+    settings: SettingsDependency,
 ) -> BatchResponse:
-    batch = await _load_owned_batch(database, batch_id, user["_id"])
+    batch = await _load_owned_batch(database, batch_id, user["_id"], settings)
     image = _find_image_or_404(batch, image_id)
 
     if image["status"] == ImageState.COMMITTED.value:
@@ -698,10 +746,11 @@ async def start_extraction(
     batch_id: str,
     database: DatabaseDependency,
     user: CurrentUserDependency,
+    settings: SettingsDependency,
 ) -> dict[str, Any]:
     # The global worker polls the database for queued items; this endpoint only
     # confirms the batch is actionable and tells the client to start polling.
-    await _load_owned_batch(database, batch_id, user["_id"])
+    await _load_owned_batch(database, batch_id, user["_id"], settings)
     return {"batchId": batch_id, "status": "extracting"}
 
 
@@ -711,8 +760,9 @@ async def retry_item(
     item_id: str,
     database: DatabaseDependency,
     user: CurrentUserDependency,
+    settings: SettingsDependency,
 ) -> BatchResponse:
-    await _load_owned_batch(database, batch_id, user["_id"])
+    await _load_owned_batch(database, batch_id, user["_id"], settings)
     retried = await reset_item_for_retry(
         database,
         batch_id,
@@ -760,8 +810,9 @@ async def update_item_draft_endpoint(
     request: UpdateItemDraftRequest,
     database: DatabaseDependency,
     user: CurrentUserDependency,
+    settings: SettingsDependency,
 ) -> BatchResponse:
-    batch = await _load_owned_batch(database, batch_id, user["_id"])
+    batch = await _load_owned_batch(database, batch_id, user["_id"], settings)
 
     draft_update = request.model_dump(exclude_unset=True, exclude={"expectedRevision"})
     if "tags" in draft_update:
@@ -815,8 +866,9 @@ async def delete_item(
     item_id: str,
     database: DatabaseDependency,
     user: CurrentUserDependency,
+    settings: SettingsDependency,
 ) -> BatchResponse:
-    await _load_owned_batch(database, batch_id, user["_id"])
+    await _load_owned_batch(database, batch_id, user["_id"], settings)
     await mark_item_deleted(
         database,
         batch_id,
@@ -837,8 +889,9 @@ async def undo_delete_item_endpoint(
     item_id: str,
     database: DatabaseDependency,
     user: CurrentUserDependency,
+    settings: SettingsDependency,
 ) -> BatchResponse:
-    await _load_owned_batch(database, batch_id, user["_id"])
+    await _load_owned_batch(database, batch_id, user["_id"], settings)
     restored = await undo_item_deletion(
         database,
         batch_id,
@@ -904,7 +957,7 @@ async def generate_variation(
     user: CurrentUserDependency,
     settings: SettingsDependency,
 ) -> BatchResponse:
-    batch = await _load_owned_batch(database, batch_id, user["_id"])
+    batch = await _load_owned_batch(database, batch_id, user["_id"], settings)
     _require_variant_mode(batch)
     item = _find_item_or_404(batch, item_id)
 
@@ -955,8 +1008,9 @@ async def edit_variation_candidate_endpoint(
     request: VariationCandidateUpdateRequest,
     database: DatabaseDependency,
     user: CurrentUserDependency,
+    settings: SettingsDependency,
 ) -> BatchResponse:
-    batch = await _load_owned_batch(database, batch_id, user["_id"])
+    batch = await _load_owned_batch(database, batch_id, user["_id"], settings)
     _require_variant_mode(batch)
 
     candidate_update = request.model_dump(exclude_unset=True, exclude={"tags", "expectedRevision"})
@@ -1002,7 +1056,7 @@ async def revalidate_variation(
     user: CurrentUserDependency,
     settings: SettingsDependency,
 ) -> BatchResponse:
-    batch = await _load_owned_batch(database, batch_id, user["_id"])
+    batch = await _load_owned_batch(database, batch_id, user["_id"], settings)
     _require_variant_mode(batch)
     _build_variant_clients(settings)
 
@@ -1039,6 +1093,7 @@ async def attest_variation(
     request: VariationAttestRequest,
     database: DatabaseDependency,
     user: CurrentUserDependency,
+    settings: SettingsDependency,
 ) -> BatchResponse:
     """Attestation: restore READY by explicit teacher acceptance.
 
@@ -1053,7 +1108,7 @@ async def attest_variation(
     revalidate this completes synchronously (200) and never touches the
     validators, so no VLM profile check applies.
     """
-    batch = await _load_owned_batch(database, batch_id, user["_id"])
+    batch = await _load_owned_batch(database, batch_id, user["_id"], settings)
     _require_variant_mode(batch)
 
     try:
@@ -1211,11 +1266,14 @@ async def submit_batch(
     batch_id: str,
     database: DatabaseDependency,
     user: CurrentUserDependency,
+    settings: SettingsDependency,
     adapter: AdapterDependency,
     storage: StorageDependency,
 ) -> SubmitSummaryResponse:
     batch = await _load_owned_batch_for_read(database, batch_id, user["_id"])
-    if is_batch_expired(batch):
+    # One captured activity time drives admission and renewal (#728).
+    now = datetime.now(UTC)
+    if is_batch_expired(batch, now=now):
         raise ApiError(409, "BATCH_EXPIRED", "Batch has expired")
     if batch["status"] not in {
         BatchState.ACTIVE.value,
@@ -1241,7 +1299,17 @@ async def submit_batch(
             )
         )
 
-    now = datetime.now(UTC)
+    # A non-terminal submit is user activity: slide the deadline once
+    # before dispatch with the request's configured TTL. The completed
+    # replay above and the expired 409 stay untouched, and the guarded
+    # write never revives an overdue row (#728).
+    await extend_batch_expiry(
+        database,
+        batch_id,
+        user["_id"],
+        now=now,
+        ttl_seconds=settings.bulk_ingestion_batch_ttl_seconds,
+    )
     if is_variant_mode(batch.get("ingestionMode")):
         return await _submit_variant_batch(
             database, adapter, storage, batch_id, user["_id"], batch, now
@@ -1408,9 +1476,13 @@ async def stream_source_image(
     image_id: str,
     database: DatabaseDependency,
     user: CurrentUserDependency,
+    settings: SettingsDependency,
     storage: StorageDependency,
 ) -> StreamingResponse:
-    batch = await _load_owned_batch(database, batch_id, user["_id"])
+    # Reads never slide the TTL (#728).
+    batch = await _load_owned_batch(
+        database, batch_id, user["_id"], settings, extend_expiry=False
+    )
     image = _find_image_or_404(batch, image_id)
     source_image = dict(image.get("sourceImage") or {})
     return stream_storage_metadata(
@@ -1427,9 +1499,13 @@ async def stream_item_crop(
     item_id: str,
     database: DatabaseDependency,
     user: CurrentUserDependency,
+    settings: SettingsDependency,
     storage: StorageDependency,
 ) -> StreamingResponse:
-    batch = await _load_owned_batch(database, batch_id, user["_id"])
+    # Reads never slide the TTL (#728).
+    batch = await _load_owned_batch(
+        database, batch_id, user["_id"], settings, extend_expiry=False
+    )
     item = _find_item_or_404(batch, item_id)
     crop = dict(item.get("crop") or {})
     return stream_storage_metadata(

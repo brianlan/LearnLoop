@@ -30,6 +30,8 @@ from app.infrastructure.ingestion.repository import (
     abandon_batch,
     commit_image_boxes,
     complete_variant_batch_if_all_submitted,
+    extend_batch_expiry,
+    get_latest_expired_unfinished_batch_for_user,
     supersede_active_batches_for_user,
     delete_batch_image,
     mark_item_deleted,
@@ -1704,6 +1706,293 @@ async def test_backfill_variation_failure_kinds_ignores_non_variant_and_pass() -
     database[INGESTION_BATCHES_COLLECTION].seed(batch, pass_batch)
 
     assert await backfill_variation_failure_kinds(database) == 0
+
+
+@pytest.mark.asyncio
+async def test_extend_batch_expiry_slides_only_forward(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch = await create_batch(database, user_id, settings, now=NOW)
+    original = (await get_batch(database, batch["_id"], user_id))["expiresAt"]
+
+    # An earlier candidate never reduces an existing later expiry.
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW + timedelta(seconds=10), ttl_seconds=60
+    )
+    assert (await get_batch(database, batch["_id"], user_id))["expiresAt"] == original
+
+    # Activity while still live slides the expiry to activity time + ttl.
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW + timedelta(minutes=30), ttl_seconds=3600
+    )
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded["expiresAt"] == NOW + timedelta(minutes=30, seconds=3600)
+
+
+@pytest.mark.asyncio
+async def test_extend_batch_expiry_never_resurrects_expired_batch(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch = await create_batch(database, user_id, settings, now=NOW)
+    original = (await get_batch(database, batch["_id"], user_id))["expiresAt"]
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"status": BatchState.EXPIRED.value}},
+    )
+
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW + timedelta(hours=1), ttl_seconds=3600
+    )
+
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded["status"] == BatchState.EXPIRED.value
+    assert loaded["expiresAt"] == original
+
+
+@pytest.mark.asyncio
+async def test_latest_expired_unfinished_batch_discrimination(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch = await create_batch(database, user_id, settings, now=NOW)
+
+    def _expires_within(seconds: int) -> datetime:
+        return NOW + timedelta(seconds=seconds)
+
+    # Active and unexpired: not an expiration notice candidate.
+    assert (
+        await get_latest_expired_unfinished_batch_for_user(
+            database, user_id, now=_expires_within(-1)
+        )
+        is None
+    )
+
+    # Active but past expiresAt (pre-cleanup) counts as expired.
+    found = await get_latest_expired_unfinished_batch_for_user(
+        database, user_id, now=_expires_within(86500)
+    )
+    assert found is not None and found["_id"] == batch["_id"]
+
+    # Explicitly expired: candidate.
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"status": BatchState.EXPIRED.value, "updatedAt": NOW}},
+    )
+    found = await get_latest_expired_unfinished_batch_for_user(
+        database, user_id, now=_expires_within(86500)
+    )
+    assert found is not None and found["_id"] == batch["_id"]
+
+    # User-closed batches (closedReason from #726) never notify.
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"closedReason": "abandoned"}},
+    )
+    assert (
+        await get_latest_expired_unfinished_batch_for_user(
+            database, user_id, now=_expires_within(86500)
+        )
+        is None
+    )
+
+    # Completed batches never notify.
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"status": BatchState.COMPLETED.value, "closedReason": None}},
+    )
+    assert (
+        await get_latest_expired_unfinished_batch_for_user(
+            database, user_id, now=_expires_within(86500)
+        )
+        is None
+    )
+
+    # Deleted batches are skipped: an older expired unfinished batch notifies.
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"status": BatchState.EXPIRED.value}},
+    )
+    later_batch = await create_batch(database, user_id, settings, now=NOW + timedelta(hours=1))
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": later_batch["_id"]},
+        {"$set": {"status": BatchState.DELETED.value, "updatedAt": NOW + timedelta(hours=2)}},
+    )
+    found = await get_latest_expired_unfinished_batch_for_user(
+        database, user_id, now=_expires_within(172000)
+    )
+    assert found is not None and found["_id"] == batch["_id"]
+
+
+@pytest.mark.asyncio
+async def test_extend_batch_expiry_handles_production_bson_dates(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    """BSON-decoded naive-UTC expiresAt must not raise on comparison (#728)."""
+    batch = await create_batch(database, user_id, settings, now=NOW)
+    # Seed exactly what PyMongo decodes: a timezone-naive UTC datetime
+    # (NOW + the fixture's 3600s default TTL).
+    naive_expiry = datetime(2026, 1, 1, 13, 0)
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"expiresAt": naive_expiry}},
+    )
+
+    # Earlier candidate: unchanged (naive vs aware comparison must not raise).
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW + timedelta(seconds=10), ttl_seconds=60
+    )
+    stored = await get_batch(database, batch["_id"], user_id)
+    assert stored["expiresAt"] == naive_expiry
+
+    # Activity while still live slides forward past the naive deadline.
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW + timedelta(minutes=30), ttl_seconds=3600
+    )
+    stored = await get_batch(database, batch["_id"], user_id)
+    assert stored["expiresAt"] == NOW + timedelta(minutes=30, seconds=3600)
+
+
+@pytest.mark.asyncio
+async def test_latest_expired_unfinished_batch_handles_production_bson_dates(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    """Active-batch expiry discrimination survives naive BSON dates (#728)."""
+    batch = await create_batch(database, user_id, settings, now=NOW)
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"expiresAt": datetime(2026, 1, 1, 13, 0)}},  # naive UTC
+    )
+
+    check_time = datetime(2026, 1, 1, 13, 0, tzinfo=UTC) + timedelta(seconds=1)
+    found = await get_latest_expired_unfinished_batch_for_user(
+        database, user_id, now=check_time
+    )
+    assert found is not None and found["_id"] == batch["_id"]
+
+    unexpired = await get_latest_expired_unfinished_batch_for_user(
+        database, user_id, now=NOW
+    )
+    assert unexpired is None
+
+
+@pytest.mark.asyncio
+async def test_extend_batch_expiry_is_atomic_forward_only(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    """The guarded write enforces live-only, forward-only renewal (#728)."""
+    batch = await create_batch(database, user_id, settings, now=NOW)
+    coll = database[INGESTION_BATCHES_COLLECTION]
+
+    # A newer renewal lands first.
+    newer_candidate = NOW + timedelta(hours=2)
+    await coll.update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"expiresAt": newer_candidate}},
+    )
+
+    # An out-of-order older renewal (candidate earlier than stored) must
+    # match nothing and never shorten the deadline.
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW + timedelta(seconds=30), ttl_seconds=3600
+    )
+    stored = await get_batch(database, batch["_id"], user_id)
+    assert stored["expiresAt"] == newer_candidate
+
+    # An overdue row still marked active is never revived by a renewal.
+    overdue = NOW - timedelta(seconds=60)
+    await coll.update_one(
+        {"_id": batch["_id"], "status": BatchState.ACTIVE.value},
+        {"$set": {"expiresAt": overdue}},
+    )
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW, ttl_seconds=3600
+    )
+    stored = await get_batch(database, batch["_id"], user_id)
+    assert stored["expiresAt"] == overdue
+
+
+@pytest.mark.asyncio
+async def test_worker_extraction_write_does_not_extend_expiry(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    """Background worker writes leave the deadline untouched (#728)."""
+    batch, image, items = await _batch_with_items(database, user_id, settings)
+    item_id = items[0]["itemId"]
+    coll = database[INGESTION_BATCHES_COLLECTION]
+    # A live deadline SHORTER than NOW + fixture TTL: a mistaken renewal
+    # would move it to NOW + 3600 and this assertion would catch it.
+    known_deadline = NOW + timedelta(seconds=30)
+    await coll.update_one(
+        {"_id": batch["_id"]}, {"$set": {"expiresAt": known_deadline}}
+    )
+    lease_until = NOW + timedelta(minutes=5)
+    await coll.update_one(
+        {"_id": batch["_id"], "items.itemId": item_id},
+        {"$set": {"items.$.status": ItemState.EXTRACTING.value, "items.$.leaseUntil": lease_until}},
+    )
+
+    saved = await save_item_extraction_success(
+        database, batch["_id"], user_id, item_id,
+        crop={"bucket": "media", "objectKey": "users/u/crop.png"},
+        draft={"text": "2+2=?"},
+        extraction={"success": True, "model": "vlm-1"},
+        lease_until=lease_until, now=NOW,
+    )
+    assert saved is True
+
+    stored = await get_batch(database, batch["_id"], user_id)
+    assert stored["expiresAt"] == known_deadline
+
+
+def test_is_batch_expired_is_inclusive_at_deadline() -> None:
+    """expiresAt == now counts as expired for admission (#728)."""
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    assert is_batch_expired({"expiresAt": now}, now=now)
+    assert is_batch_expired({"expiresAt": datetime(2026, 1, 1, 12, 0)}, now=now)
+    assert not is_batch_expired(
+        {"expiresAt": now + timedelta(seconds=1)}, now=now
+    )
+
+
+@pytest.mark.asyncio
+async def test_extend_batch_expiry_overlapping_writes_keep_latest(
+    database: FakeDatabase,
+    user_id: ObjectId,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An older renewal interleaved after a newer one cannot shorten (#728).
+
+    The newer write completes fully before the older write proceeds —
+    exactly the pause/resume overlap a non-atomic read/check/write loses.
+    """
+    batch = await create_batch(database, user_id, settings, now=NOW)
+    coll = database[INGESTION_BATCHES_COLLECTION]
+    real_update_one = coll.update_one
+    newer_candidate = NOW + timedelta(seconds=60, hours=1)
+    fired = {"once": False}
+
+    async def overlapping_update_one(query, update, **kwargs):
+        if not fired["once"]:
+            fired["once"] = True
+            # The newer renewal completes entirely first.
+            await real_update_one(
+                {
+                    "_id": batch["_id"],
+                    "userId": user_id,
+                    "status": BatchState.ACTIVE.value,
+                },
+                {"$set": {"expiresAt": newer_candidate}},
+            )
+        return await real_update_one(query, update, **kwargs)
+
+    monkeypatch.setattr(coll, "update_one", overlapping_update_one)
+
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW + timedelta(seconds=30), ttl_seconds=3600
+    )
+
+    stored = await get_batch(database, batch["_id"], user_id)
+    assert stored["expiresAt"] == newer_candidate
 
 
 def test_is_detection_lease_valid_normalizes_naive_bson_dates() -> None:

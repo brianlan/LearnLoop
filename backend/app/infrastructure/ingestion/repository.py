@@ -123,7 +123,10 @@ def is_batch_expired(batch: Document, *, now: datetime | None = None) -> bool:
         return False
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=UTC)
-    return expires_at < (now or _now())
+    # Inclusive cutoff: at exactly expiresAt the batch is expired for
+    # admission, matching the reads' ``expiresAt > now`` filter and the
+    # renewal guard's live-window predicate (#728).
+    return expires_at <= (now or _now())
 
 
 def _find_item(batch: Document, item_id: str) -> dict[str, Any] | None:
@@ -619,6 +622,8 @@ async def save_image_detection_failure(
     )
 
 
+
+
 def is_detection_lease_valid(lease_until: Any, *, now: datetime) -> bool:
     """True while an in-flight detection lease still holds (#727).
 
@@ -698,6 +703,69 @@ async def recover_stale_image_detections(
         )
         recovered += result.modified_count
     return recovered
+
+
+async def extend_batch_expiry(
+    database: Any,
+    batch_id: str | ObjectId,
+    user_id: Any,
+    *,
+    now: datetime,
+    ttl_seconds: float,
+) -> None:
+    """Slide an active batch's expiry forward on user activity (#728).
+
+    One atomic guarded write: only an owned ACTIVE batch whose stored
+    deadline is still live (``expiresAt > now``) and earlier than the
+    candidate (``expiresAt < candidate``) is renewed, so out-of-order
+    concurrent renewals can never shorten the deadline and an overdue row
+    is never revived. Mongo compares the stored date server-side; the fake
+    mirrors that with UTC-safe datetime comparisons.
+    """
+    candidate = now + timedelta(seconds=ttl_seconds)
+    await _collection(database).update_one(
+        {
+            "_id": _object_id(batch_id),
+            "userId": user_id,
+            "status": BatchState.ACTIVE.value,
+            "expiresAt": {"$gt": now, "$lt": candidate},
+        },
+        {"$set": {"expiresAt": candidate}},
+    )
+
+
+async def get_latest_expired_unfinished_batch_for_user(
+    database: Any,
+    user_id: Any,
+    *,
+    now: datetime,
+) -> Document | None:
+    """The user's newest non-deleted batch if it expired unfinished (#728).
+
+    Unfinished means not ``completed`` and never closed by the user
+    (``closedReason`` from #726). An ACTIVE batch that passed its
+    ``expiresAt`` but has not been cleaned up yet counts as expired too.
+    """
+    newest = await _collection(database).find_one(
+        {"userId": user_id, "status": {"$ne": BatchState.DELETED.value}},
+        sort=[("updatedAt", DESCENDING), ("createdAt", DESCENDING)],
+    )
+    if newest is None or newest.get("closedReason") is not None:
+        return None
+    status = newest.get("status")
+    if status == BatchState.COMPLETED.value:
+        return None
+    if status == BatchState.EXPIRED.value:
+        return newest
+    if status == BatchState.ACTIVE.value:
+        expires_at = newest.get("expiresAt")
+        # Normalize BSON-decoded naive UTC before the aware comparison.
+        if isinstance(expires_at, datetime) and expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        if expires_at is not None and expires_at > now:
+            return None
+        return newest
+    return None
 
 
 async def save_image_boxes_and_subject(
