@@ -16,10 +16,12 @@ from httpx import ASGITransport, AsyncClient
 
 from app.domain.ingestion import ImageState
 from app.infrastructure.config.settings import Settings
+from app.infrastructure.ingestion import repository
 from app.infrastructure.storage.mongo import get_mongo_adapter
 from app.infrastructure.storage.s3 import StorageObjectNotFoundError
 from app.infrastructure.vlm.client import DetectionResult, ExtractionResult, ProblemBox
 from app.main import create_app
+from app.presentation import bulk_ingestion
 from app.presentation.deps import (
     create_helper_vlm_client,
     get_app_settings,
@@ -5252,6 +5254,57 @@ async def test_active_404_details_for_active_batch_expired_in_place(
 
     assert response.status_code == 404
     assert response.json()["error"]["details"]["reason"] == "BATCH_EXPIRED"
+
+
+@pytest.mark.asyncio
+async def test_active_404_details_when_batch_expires_during_recovery(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A batch that crosses expiry during lease recovery still classifies the
+    reselect miss as inactivity, matching an immediate second read (#728)."""
+    database: FakeDatabase = bulk_app.state.fake_database
+    batch_id, _ = await create_batch_with_image(authenticated_bulk_client)
+
+    t_active = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    t_after = datetime(2026, 1, 1, 12, 0, 10, tzinfo=UTC)
+    # Clock pops in request order: select, stale check, reselect, classifier.
+    script = [t_active, t_active, t_after, t_after]
+
+    class ScriptedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return script.pop(0) if script else t_after
+
+    await database["ingestion_batches"].update_one(
+        {"_id": ObjectId(batch_id)},
+        {
+            "$set": {
+                "expiresAt": ScriptedDateTime(2026, 1, 1, 12, 0, 5, tzinfo=UTC),
+                "images.0.status": ImageState.DETECTING.value,
+                "images.0.detection.detectToken": "stale-token",
+                "images.0.detection.detectLeaseUntil": ScriptedDateTime(
+                    2026, 1, 1, 11, 59, tzinfo=UTC
+                ),
+                "updatedAt": datetime.now(UTC),
+            }
+        },
+    )
+    monkeypatch.setattr(bulk_ingestion, "datetime", ScriptedDateTime)
+    monkeypatch.setattr(repository, "datetime", ScriptedDateTime)
+
+    response = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+
+    assert response.status_code == 404
+    details = response.json()["error"]["details"]
+    assert details["reason"] == "BATCH_EXPIRED"
+    assert details["expiredAt"] == "2026-01-01T12:00:05+00:00"
+
+    # An immediate second read classifies identically: no notice flicker.
+    second = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+    assert second.status_code == 404
+    assert second.json()["error"]["details"] == details
 
 
 @pytest.mark.asyncio

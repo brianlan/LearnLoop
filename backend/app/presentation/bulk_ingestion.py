@@ -365,10 +365,23 @@ async def get_active_batch(
     user: CurrentUserDependency,
 ) -> BatchResponse:
     batch = await get_active_batch_for_user(database, user["_id"])
+    if batch is not None:
+        now = datetime.now(UTC)
+        if not _has_stale_detecting_image(batch, now):
+            return BatchResponse(**serialize_batch(batch))
+        # Detail reads and the active read share the lease-expiry rule, so an
+        # interrupted detection recovers no matter which read finds it (#727).
+        # The batch may have been closed concurrently while recovering; reselect
+        # through the active query instead of trusting a by-ID reread so a
+        # superseded batch is never served here (#726/#727).
+        await recover_stale_image_detections(database, batch["_id"], user["_id"], now=now)
+        batch = await get_active_batch_for_user(database, user["_id"])
     if batch is None:
-        # A generic 404 stays backward compatible; a most-recent unfinished
-        # batch that expired by inactivity adds machine-readable details so
-        # the wizard can show an expiration notice (#728).
+        # Either miss — the first lookup or the reselect after recovery — goes
+        # through the same expiry classifier (#728): a most-recent unfinished
+        # batch that expired by inactivity adds machine-readable details so the
+        # wizard can show an expiration notice; an explicitly closed batch
+        # keeps the plain backward-compatible 404.
         latest = await get_latest_expired_unfinished_batch_for_user(
             database, user["_id"], now=datetime.now(UTC)
         )
@@ -386,18 +399,6 @@ async def get_active_batch(
                     ),
                 },
             )
-        raise ApiError(404, "NOT_FOUND", "No active batch found")
-    now = datetime.now(UTC)
-    if not _has_stale_detecting_image(batch, now):
-        return BatchResponse(**serialize_batch(batch))
-    # Detail reads and the active read share the lease-expiry rule, so an
-    # interrupted detection recovers no matter which read finds it (#727).
-    # The batch may have been closed concurrently while recovering; reselect
-    # through the active query instead of trusting a by-ID reread so a
-    # superseded batch is never served here (#726/#727).
-    await recover_stale_image_detections(database, batch["_id"], user["_id"], now=now)
-    batch = await get_active_batch_for_user(database, user["_id"])
-    if batch is None:
         raise ApiError(404, "NOT_FOUND", "No active batch found")
     return BatchResponse(**serialize_batch(batch))
 
