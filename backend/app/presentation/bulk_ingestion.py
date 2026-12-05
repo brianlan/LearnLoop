@@ -343,14 +343,15 @@ async def get_active_batch(
     batch = await get_active_batch_for_user(database, user["_id"])
     if batch is None:
         raise ApiError(404, "NOT_FOUND", "No active batch found")
-    if not _has_stale_detecting_image(batch, datetime.now(UTC)):
+    now = datetime.now(UTC)
+    if not _has_stale_detecting_image(batch, now):
         return BatchResponse(**serialize_batch(batch))
     # Detail reads and the active read share the lease-expiry rule, so an
     # interrupted detection recovers no matter which read finds it (#727).
-    await _recover_stale_detections(database, batch, batch["_id"], user["_id"])
     # The batch may have been closed concurrently while recovering; reselect
     # through the active query instead of trusting a by-ID reread so a
     # superseded batch is never served here (#726/#727).
+    await recover_stale_image_detections(database, batch["_id"], user["_id"], now=now)
     batch = await get_active_batch_for_user(database, user["_id"])
     if batch is None:
         raise ApiError(404, "NOT_FOUND", "No active batch found")
