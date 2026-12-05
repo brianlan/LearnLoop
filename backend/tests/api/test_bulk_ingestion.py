@@ -5179,3 +5179,38 @@ async def test_expired_batch_mutation_returns_409_without_extending(
 
     stored = await database["ingestion_batches"].find_one({"_id": ObjectId(batch_id)})
     assert stored["expiresAt"] == seeded_expiry
+
+
+@pytest.mark.asyncio
+async def test_interactive_mutation_with_production_bson_expires_at(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    """A BSON-decoded naive-UTC expiresAt must not 500 mutations (#728).
+
+    PyMongo decodes stored dates as timezone-naive UTC; the sliding-TTL
+    comparison normalizes before comparing against the aware clock.
+    """
+    from bson import decode as bson_decode, encode as bson_encode
+
+    database: FakeDatabase = bulk_app.state.fake_database
+    create_response = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    assert create_response.status_code == 201
+    batch_id = create_response.json()["batch"]["id"]
+
+    stored = await database["ingestion_batches"].find_one({"_id": ObjectId(batch_id)})
+    # Roundtrip the whole document through the production BSON codec so
+    # expiresAt arrives exactly as real Mongo decodes it (naive UTC).
+    await database["ingestion_batches"].update_one(
+        {"_id": ObjectId(batch_id)},
+        {"$set": bson_decode(bson_encode({"expiresAt": stored["expiresAt"]}))},
+    )
+
+    upload_response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images",
+        files={"images": ("test.png", make_valid_png_bytes(), "image/png")},
+    )
+    assert upload_response.status_code == 201
+
+    active = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+    assert active.status_code == 200

@@ -1605,3 +1605,55 @@ async def test_latest_expired_unfinished_batch_discrimination(
         database, user_id, now=_expires_within(172000)
     )
     assert found is not None and found["_id"] == batch["_id"]
+
+
+@pytest.mark.asyncio
+async def test_extend_batch_expiry_handles_production_bson_dates(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    """BSON-decoded naive-UTC expiresAt must not raise on comparison (#728)."""
+    batch = await create_batch(database, user_id, settings, now=NOW)
+    # Seed exactly what PyMongo decodes: a timezone-naive UTC datetime
+    # (NOW + the fixture's 3600s default TTL).
+    naive_expiry = datetime(2026, 1, 1, 13, 0)
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"expiresAt": naive_expiry}},
+    )
+
+    # Earlier candidate: unchanged (naive vs aware comparison must not raise).
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW + timedelta(seconds=10), ttl_seconds=60
+    )
+    stored = await get_batch(database, batch["_id"], user_id)
+    assert stored["expiresAt"] == naive_expiry
+
+    # Later candidate: slides forward.
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW + timedelta(hours=2), ttl_seconds=3600
+    )
+    stored = await get_batch(database, batch["_id"], user_id)
+    assert stored["expiresAt"] == NOW + timedelta(hours=2, seconds=3600)
+
+
+@pytest.mark.asyncio
+async def test_latest_expired_unfinished_batch_handles_production_bson_dates(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    """Active-batch expiry discrimination survives naive BSON dates (#728)."""
+    batch = await create_batch(database, user_id, settings, now=NOW)
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"expiresAt": datetime(2026, 1, 1, 13, 0)}},  # naive UTC
+    )
+
+    check_time = datetime(2026, 1, 1, 13, 0, tzinfo=UTC) + timedelta(seconds=1)
+    found = await get_latest_expired_unfinished_batch_for_user(
+        database, user_id, now=check_time
+    )
+    assert found is not None and found["_id"] == batch["_id"]
+
+    unexpired = await get_latest_expired_unfinished_batch_for_user(
+        database, user_id, now=NOW
+    )
+    assert unexpired is None

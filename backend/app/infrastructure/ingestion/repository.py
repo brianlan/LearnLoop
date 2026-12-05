@@ -614,6 +614,10 @@ async def extend_batch_expiry(
     if batch is None or batch.get("status") != BatchState.ACTIVE.value:
         return
     expires_at = batch.get("expiresAt")
+    # PyMongo decodes BSON dates as timezone-naive UTC while ``now`` is
+    # aware; normalize so the comparison works on production Mongo (#728).
+    if isinstance(expires_at, datetime) and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
     candidate = now + timedelta(seconds=ttl_seconds)
     if expires_at is not None and expires_at > candidate:
         return
@@ -652,6 +656,9 @@ async def get_latest_expired_unfinished_batch_for_user(
         return newest
     if status == BatchState.ACTIVE.value:
         expires_at = newest.get("expiresAt")
+        # Normalize BSON-decoded naive UTC before the aware comparison.
+        if isinstance(expires_at, datetime) and expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
         if expires_at is not None and expires_at > now:
             return None
         return newest
