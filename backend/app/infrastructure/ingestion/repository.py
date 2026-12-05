@@ -668,6 +668,9 @@ async def recover_stale_image_detections(
             {
                 "_id": _object_id(batch_id),
                 "userId": user_id,
+                # A batch closed concurrently (e.g. superseded by Create)
+                # must not be modified by a stale recovery (#727).
+                "status": BatchState.ACTIVE.value,
                 "images": {
                     "$elemMatch": {
                         "imageId": image["imageId"],

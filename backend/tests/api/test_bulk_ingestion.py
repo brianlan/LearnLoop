@@ -5261,3 +5261,142 @@ async def test_out_of_image_detection_box_fails_retryably(
     database = bulk_app.state.fake_database
     stored = await database["ingestion_batches"].find_one({"_id": ObjectId(batch_id)})
     assert stored.get("items", []) == []
+
+
+@pytest.mark.asyncio
+async def test_active_read_never_serves_batch_superseded_during_recovery(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A batch closed mid-recovery is never served by GET /active (#727)."""
+    from datetime import timedelta
+
+    from app.infrastructure.config.settings import Settings
+    from app.infrastructure.ingestion.repository import (
+        create_batch as create_batch_repo,
+    )
+    from app.infrastructure.ingestion.documents import ImageState
+    from app.presentation import bulk_ingestion as bulk_ingestion_module
+
+    database: FakeDatabase = bulk_app.state.fake_database
+    stale_batch_id, _image_id = await create_batch_with_image(authenticated_bulk_client)
+    # Legacy stale row: DETECTING without a lease triggers recovery.
+    await database["ingestion_batches"].update_one(
+        {"_id": ObjectId(stale_batch_id)},
+        {
+            "$set": {
+                "images.0.status": ImageState.DETECTING.value,
+                "images.0.detection": {"detectToken": "legacy-token"},
+                "updatedAt": datetime.now(UTC) - timedelta(seconds=30),
+            }
+        },
+    )
+
+    real_recover = bulk_ingestion_module.recover_stale_image_detections
+    captured: dict[str, ObjectId] = {}
+
+    async def interleaved_recover(database_, batch_id_, user_id_, *, now):
+        replacement = await create_batch_repo(
+            database_, user_id_, Settings(s3_bucket="learnloop-media"), now=now
+        )
+        captured["replacement"] = replacement["_id"]
+        return await real_recover(database_, batch_id_, user_id_, now=now)
+
+    monkeypatch.setattr(
+        bulk_ingestion_module, "recover_stale_image_detections", interleaved_recover
+    )
+
+    response = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+
+    assert response.status_code == 200
+    assert response.json()["batch"]["id"] == str(captured["replacement"])
+
+    # The superseded batch stayed closed and untouched by recovery.
+    stale = await database["ingestion_batches"].find_one(
+        {"_id": ObjectId(stale_batch_id)}
+    )
+    assert stale["status"] == "expired"
+    assert stale["closedReason"] == "superseded"
+    assert stale["images"][0]["status"] == ImageState.DETECTING.value
+
+
+@pytest.mark.asyncio
+async def test_active_read_returns_404_when_recovered_batch_was_superseded(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No replacement after mid-read closure: plain 404, not the old batch."""
+    from datetime import timedelta
+
+    from app.infrastructure.ingestion.documents import ImageState
+    from app.infrastructure.ingestion.repository import (
+        supersede_active_batches_for_user,
+    )
+    from app.presentation import bulk_ingestion as bulk_ingestion_module
+
+    database: FakeDatabase = bulk_app.state.fake_database
+    stale_batch_id, _image_id = await create_batch_with_image(authenticated_bulk_client)
+    await database["ingestion_batches"].update_one(
+        {"_id": ObjectId(stale_batch_id)},
+        {
+            "$set": {
+                "images.0.status": ImageState.DETECTING.value,
+                "images.0.detection": {"detectToken": "legacy-token"},
+                "updatedAt": datetime.now(UTC) - timedelta(seconds=30),
+            }
+        },
+    )
+
+    real_recover = bulk_ingestion_module.recover_stale_image_detections
+
+    async def close_only_then_recover(database_, batch_id_, user_id_, *, now):
+        await supersede_active_batches_for_user(
+            database_, user_id_, closed_reason="superseded", now=now
+        )
+        return await real_recover(database_, batch_id_, user_id_, now=now)
+
+    monkeypatch.setattr(
+        bulk_ingestion_module, "recover_stale_image_detections", close_only_then_recover
+    )
+
+    response = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "NOT_FOUND"
+    stale = await database["ingestion_batches"].find_one(
+        {"_id": ObjectId(stale_batch_id)}
+    )
+    assert stale["images"][0]["status"] == ImageState.DETECTING.value
+
+
+@pytest.mark.asyncio
+async def test_detection_with_zero_source_dimensions_succeeds(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+    helper_vlm: FakeHelperVLMClient,
+) -> None:
+    """Zero/missing source dimensions skip bounds, not crop validity (#727)."""
+    database: FakeDatabase = bulk_app.state.fake_database
+    batch_id, image_id = await create_batch_with_image(authenticated_bulk_client)
+    await database["ingestion_batches"].update_one(
+        {"_id": ObjectId(batch_id)},
+        {"$set": {"images.0.sourceImage.width": 0, "images.0.sourceImage.height": 0}},
+    )
+    helper_vlm.responses.append(
+        make_detection_result(
+            subject="math",
+            boxes=[ProblemBox(x=0, y=0, width=5, height=5)],
+        )
+    )
+
+    response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images/{image_id}/detect"
+    )
+
+    assert response.status_code == 200
+    image = response.json()["batch"]["images"][0]
+    assert image["status"] == "ready"
+    assert image["boxes"][0]["width"] == 5.0
+    assert image["boxes"][0]["height"] == 5.0

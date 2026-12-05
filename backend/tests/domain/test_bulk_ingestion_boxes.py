@@ -56,9 +56,11 @@ def test_validate_boxes_skips_bounds_when_dimensions_missing() -> None:
 
 
 def test_expand_boxes_with_margins_interior_box() -> None:
+    # Non-square image so a swapped horizontal/vertical margin multiplier
+    # cannot pass (width-based 5% vs height-based 2% differ per axis).
     boxes = [{"boxId": "box-1", "x": 50, "y": 50, "width": 20, "height": 20}]
-    assert expand_boxes_with_margins(boxes, 100, 100) == [
-        {"boxId": "box-1", "x": 45.0, "y": 48.0, "width": 30.0, "height": 24.0}
+    assert expand_boxes_with_margins(boxes, 400, 200) == [
+        {"boxId": "box-1", "x": 30.0, "y": 46.0, "width": 60.0, "height": 28.0}
     ]
 
 

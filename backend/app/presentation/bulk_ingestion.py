@@ -343,9 +343,17 @@ async def get_active_batch(
     batch = await get_active_batch_for_user(database, user["_id"])
     if batch is None:
         raise ApiError(404, "NOT_FOUND", "No active batch found")
+    if not _has_stale_detecting_image(batch, datetime.now(UTC)):
+        return BatchResponse(**serialize_batch(batch))
     # Detail reads and the active read share the lease-expiry rule, so an
     # interrupted detection recovers no matter which read finds it (#727).
-    batch = await _recover_stale_detections(database, batch, batch["_id"], user["_id"])
+    await _recover_stale_detections(database, batch, batch["_id"], user["_id"])
+    # The batch may have been closed concurrently while recovering; reselect
+    # through the active query instead of trusting a by-ID reread so a
+    # superseded batch is never served here (#726/#727).
+    batch = await get_active_batch_for_user(database, user["_id"])
+    if batch is None:
+        raise ApiError(404, "NOT_FOUND", "No active batch found")
     return BatchResponse(**serialize_batch(batch))
 
 
@@ -497,6 +505,13 @@ async def detect_image_boxes(
             result = await vlm.detect_problem_boxes(
                 image_base64=base64.b64encode(image_bytes).decode()
             )
+            # Bounds apply only when BOTH source dimensions are positive:
+            # the size reader can return zero/missing metadata, and the
+            # issue's fallback skips expansion and bounds there (#727).
+            source_width = source_image.get("width")
+            source_height = source_image.get("height")
+            if not source_width or not source_height:
+                source_width = source_height = None
             # Validate the FINAL geometry: a provider box wholly outside the
             # image can pass pre-expansion validation, then clamp to a
             # negative-size crop (#727). Such detections fail retryably
@@ -506,11 +521,11 @@ async def detect_image_boxes(
                     validate_boxes(
                         [box.model_dump() for box in result.boxes], None, None
                     ),
-                    source_image.get("width"),
-                    source_image.get("height"),
+                    source_width,
+                    source_height,
                 ),
-                source_image.get("width"),
-                source_image.get("height"),
+                source_width,
+                source_height,
             )
             await save_image_detection_success(
                 database,
@@ -562,14 +577,10 @@ async def detect_image_boxes(
             )
 
     # The client may disconnect mid-request (reload/navigation cancels this
-    # handler). The shielded task keeps running so the paid VLM result still
-    # persists ready/detect-failed; a hard process death is covered by the
-    # detection lease recovery (#727).
-    detect_task = asyncio.create_task(_detect_and_persist())
-    # The client may disconnect mid-request (reload/navigation cancels this
     # handler). The shield keeps the task running so the paid VLM result
     # still persists ready/detect-failed; hard process death is covered by
     # the detection lease recovery (#727). Cancellation propagates naturally.
+    detect_task = asyncio.create_task(_detect_and_persist())
     await asyncio.shield(detect_task)
 
     updated_batch = await get_batch(database, batch_id, user["_id"])
