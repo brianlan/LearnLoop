@@ -487,6 +487,93 @@ async def test_upload_to_batch_closed_mid_request_rejects_and_removes_media(
         racing_storage.get_object(bucket, object_key)
 
 
+def _seed_live_submit_reservation(
+    database: FakeDatabase, batch_id: str, *, live: bool
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    expires_at = (
+        datetime.now(UTC) + timedelta(seconds=30)
+        if live
+        else datetime.now(UTC) - timedelta(seconds=1)
+    )
+    documents = database["ingestion_batches"]._documents
+    for document in documents:
+        if str(document["_id"]) == batch_id:
+            document["items"] = [
+                {
+                    "itemId": "item-1",
+                    "status": "ready",
+                    "variation": {
+                        "submitReservation": {"token": "tok-1", "expiresAt": expires_at}
+                    },
+                }
+            ]
+
+
+@pytest.mark.asyncio
+async def test_abandon_is_retryable_busy_while_submission_in_progress(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    create_response = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+    database: FakeDatabase = bulk_app.state.fake_database
+    _seed_live_submit_reservation(database, batch_id, live=True)
+
+    busy = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/abandon"
+    )
+    assert busy.status_code == 409
+    assert busy.json()["error"]["code"] == "SUBMISSION_IN_PROGRESS"
+
+    stored = await database["ingestion_batches"].find_one({"_id": ObjectId(batch_id)})
+    assert stored is not None
+    assert stored["status"] == "active"
+
+    # Once the reservation expires (crashed submit), closing succeeds.
+    for document in database["ingestion_batches"]._documents:
+        if str(document["_id"]) == batch_id:
+            document["items"] = []
+    done = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/abandon"
+    )
+    assert done.status_code == 200
+    assert done.json()["batch"]["status"] == "expired"
+
+
+@pytest.mark.asyncio
+async def test_create_is_retryable_busy_while_submission_in_progress(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    create_response = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+    database: FakeDatabase = bulk_app.state.fake_database
+    _seed_live_submit_reservation(database, batch_id, live=True)
+
+    busy = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    assert busy.status_code == 409
+    assert busy.json()["error"]["code"] == "SUBMISSION_IN_PROGRESS"
+
+    # No replacement was created while the old batch stayed active.
+    stored = await database["ingestion_batches"].find_one({"_id": ObjectId(batch_id)})
+    assert stored is not None
+    assert stored["status"] == "active"
+    batches = await database["ingestion_batches"].find({}).to_list(length=None)
+    assert len(batches) == 1
+
+    # Ordinary creation (no live reservation) still supersedes.
+    _seed_live_submit_reservation(database, batch_id, live=False)
+    replacement = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    assert replacement.status_code == 201
+    assert replacement.json()["batch"]["id"] != batch_id
+    stored = await database["ingestion_batches"].find_one({"_id": ObjectId(batch_id)})
+    assert stored is not None
+    assert stored["status"] == "expired"
+    assert stored["closedReason"] == "superseded"
+
+
 @pytest.mark.asyncio
 async def test_abandon_batch_requires_authentication(
     bulk_client: AsyncClient,

@@ -30,6 +30,7 @@ from app.infrastructure.ingestion.image_size import get_image_size
 from app.infrastructure.ingestion.pdf import PdfRenderError, render_pdf_pages
 from app.infrastructure.ingestion.repository import (
     BatchClosedError,
+    BatchBusyError,
     abandon_batch as abandon_batch_repo,
     add_source_image,
     commit_image_boxes,
@@ -280,7 +281,16 @@ async def create_batch(
                 session=txn_session,
             )
 
-        batch = await session.with_transaction(_transaction)
+        try:
+            batch = await session.with_transaction(_transaction)
+        except BatchBusyError:
+            # The current batch has a live submit reservation: closing it now
+            # could make a committed problem look unsaved. Retryable (#726).
+            raise ApiError(
+                409,
+                "SUBMISSION_IN_PROGRESS",
+                "A submission is in progress; try again shortly",
+            )
     return BatchResponse(**serialize_batch(batch))
 
 
@@ -303,13 +313,22 @@ async def abandon_batch(
 ) -> BatchResponse:
     """Explicitly close the current batch ("Start a new batch", #726).
 
-    Idempotent for already-closed owned batches; ownership via the read
-    guard returns 404 for other users' batches.
+    Idempotent for already-closed owned batches; missing or foreign batches
+    map to the same 404 contract. A live submit reservation yields a
+    retryable 409 instead of closing mid-submit.
     """
-    await _load_owned_batch_for_read(database, batch_id, user["_id"])
-    updated_batch = await abandon_batch_repo(
-        database, batch_id, user["_id"], now=datetime.now(UTC)
-    )
+    try:
+        updated_batch = await abandon_batch_repo(
+            database, batch_id, user["_id"], now=datetime.now(UTC)
+        )
+    except ValueError as exc:
+        raise ApiError(404, "NOT_FOUND", "Batch not found") from exc
+    except BatchBusyError:
+        raise ApiError(
+            409,
+            "SUBMISSION_IN_PROGRESS",
+            "A submission is in progress; try again shortly",
+        )
     return BatchResponse(**serialize_batch(updated_batch))
 
 

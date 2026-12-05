@@ -43,6 +43,26 @@ INGESTION_BATCH_OWNERS_COLLECTION = "ingestion_batch_owners"
 class BatchClosedError(ValueError):
     """The owned batch exists but is no longer active (closed concurrently)."""
 
+
+class BatchBusyError(RuntimeError):
+    """A live submit reservation blocks closing the batch (retryable)."""
+
+
+def _has_live_submit_reservation(batch: Document, now: datetime) -> bool:
+    """Whether any item holds a submit reservation that is still live."""
+    for item in batch.get("items", []):
+        reservation = (item.get("variation") or {}).get("submitReservation")
+        if not reservation:
+            continue
+        expires_at = reservation.get("expiresAt")
+        if expires_at is None:
+            continue
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        if expires_at > now:
+            return True
+    return False
+
 BATCH_INDEXES = [
     {
         "keys": [("userId", ASCENDING), ("status", ASCENDING), ("expiresAt", ASCENDING)],
@@ -74,6 +94,10 @@ def _now() -> datetime:
 
 def _collection(database: Any) -> Any:
     return database[INGESTION_BATCHES_COLLECTION]
+
+
+def _owners_collection(database: Any) -> Any:
+    return database[INGESTION_BATCH_OWNERS_COLLECTION]
 
 
 def _object_id(value: str | ObjectId) -> ObjectId:
@@ -165,6 +189,11 @@ async def supersede_active_batches_for_user(
     }
     batches = await _collection(database).find(query, session=session).to_list(length=None)
     for batch in batches:
+        if _has_live_submit_reservation(batch, current):
+            # An in-flight submit owns this batch: closing it now would make
+            # a committed problem look unsaved. Creation aborts (retryable)
+            # and the transaction rolls the partial closure back (#726).
+            raise BatchBusyError("A submission is in progress; retry shortly")
         result = await _collection(database).update_one(
             {
                 "_id": batch["_id"],
@@ -207,8 +236,9 @@ async def create_batch(
     ttl_seconds = settings.bulk_ingestion_batch_ttl_seconds
     batch_id = ObjectId()
     # Single active batch per user: claim + supersede + insert commit together
-    # so a stale batch can never shadow the new one on reload (#726).
-    await _collection(database).update_one(
+    # so a stale batch can never shadow the new one on reload (#726). The
+    # claim lives in its own collection (different lifecycle from a batch).
+    await _owners_collection(database).update_one(
         {"_id": str(user_id)},
         {"$set": {"activeBatchId": batch_id, "updatedAt": current}},
         upsert=True,
@@ -275,28 +305,37 @@ async def abandon_batch(
     missing or foreign batch raises the ``ValueError`` contract.
     """
     current = now or _now()
-    updated = await _collection(database).find_one_and_update(
-        {
-            "_id": _object_id(batch_id),
-            "userId": user_id,
-            "status": BatchState.ACTIVE.value,
-        },
-        {
-            "$set": {
-                "status": BatchState.EXPIRED.value,
-                "closedReason": "abandoned",
-                "updatedAt": current,
+    collection = _collection(database)
+    for _ in range(_MAX_OCC_ATTEMPTS):
+        batch = await _load_batch_for_update(database, batch_id, user_id)
+        if batch.get("status") != BatchState.ACTIVE.value:
+            # Already closed: idempotent, returns the stored document.
+            return batch
+        if _has_live_submit_reservation(batch, current):
+            # An in-flight submit owns this batch: closing it now would make
+            # a committed problem look unsaved. Retryable busy response.
+            raise BatchBusyError("A submission is in progress; retry shortly")
+        updated = await collection.find_one_and_update(
+            {
+                "_id": _object_id(batch_id),
+                "userId": user_id,
+                "status": BatchState.ACTIVE.value,
+                **_revision_guard(batch),
             },
-            "$inc": {"revision": 1},
-        },
-        return_document=ReturnDocument.AFTER,
-    )
-    if updated is not None:
-        return updated
-    batch = await get_batch(database, batch_id, user_id)
-    if batch is None:
-        raise ValueError("Batch not found")
-    return batch
+            {
+                "$set": {
+                    "status": BatchState.EXPIRED.value,
+                    "closedReason": "abandoned",
+                    "updatedAt": current,
+                },
+                "$inc": {"revision": 1},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        if updated is not None:
+            return updated
+        # Lost race (a reserve/close bumped the revision): re-read and re-decide.
+    raise RuntimeError("abandon_batch lost too many races")
 
 
 # Bound for optimistic-concurrency retries (guarded read-compute-write
@@ -786,6 +825,10 @@ async def save_item_extraction_success(
         {
             "_id": _object_id(batch_id),
             "userId": user_id,
+            # Fence against a close+cleanup that raced the in-flight
+            # extraction: media must not land on a closed batch whose cleanup
+            # snapshot already ran (#726).
+            "status": BatchState.ACTIVE.value,
             "items": {
                 "$elemMatch": {
                     "itemId": item_id,
@@ -814,7 +857,16 @@ async def save_item_extraction_success(
             "$inc": {"revision": 1},
         },
     )
-    return result is not None
+    if result is not None:
+        return True
+    # Distinguish a closed batch from a lost lease: the caller must drop the
+    # just-created crop for a confirmed closed-batch rejection (#726).
+    batch = await _collection(database).find_one(
+        {"_id": _object_id(batch_id), "userId": user_id}
+    )
+    if batch is not None and batch.get("status") != BatchState.ACTIVE.value:
+        raise BatchClosedError("Batch is not active")
+    return False
 
 
 async def save_item_extraction_failure(
@@ -1285,6 +1337,11 @@ async def submit_items_and_complete_batch(
 
     for _ in range(_MAX_OCC_ATTEMPTS):
         batch = await _load_batch_for_update(database, batch_id, user_id)
+        if batch.get("status") != BatchState.ACTIVE.value:
+            # Terminal batch (a raced close after the reservation expired):
+            # respect it — never overwrite outcomes into a closed batch nor
+            # flip its status (#726).
+            return batch
 
         items = [dict(item) for item in batch.get("items", [])]
         for item in items:
@@ -1418,6 +1475,11 @@ async def complete_variant_batch_if_all_submitted(
         if batch.get("status") == BatchState.COMPLETED.value:
             # Terminal state: a concurrent submit already completed the batch
             # after this caller's item was committed. Idempotent success.
+            return True
+        if batch.get("status") != BatchState.ACTIVE.value:
+            # Expired/abandoned/deleted by a raced close: the item record
+            # already committed. Respect the terminal batch — never overwrite
+            # its status or spin the retry loop on it (#726).
             return True
         all_submitted = True
         has_submitted = False

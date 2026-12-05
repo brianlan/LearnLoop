@@ -14,11 +14,12 @@ from app.infrastructure.ingestion.crop import crop_image_to_box
 from app.infrastructure.ingestion.documents import build_crop_image
 from app.infrastructure.ingestion.repository import (
     INGESTION_BATCHES_COLLECTION,
+    BatchClosedError,
     claim_item,
     save_item_extraction_failure,
     save_item_extraction_success,
 )
-from app.infrastructure.storage.s3 import S3StorageAdapter
+from app.infrastructure.storage.s3 import S3StorageAdapter, StorageObjectNotFoundError
 from app.infrastructure.vlm.base_client import BaseVLMError
 from app.infrastructure.vlm.client import VLMClient
 
@@ -302,7 +303,8 @@ async def process_item(
     canonical_graph_dsl, graph_dsl_reasons = sanitize_graph_dsl_for_storage(
         result.graph_dsl
     )
-    saved = await save_item_extraction_success(
+    try:
+        saved = await save_item_extraction_success(
         database,
         batch_id,
         user_id,
@@ -331,6 +333,19 @@ async def process_item(
         lease_until=item.get("leaseUntil"),
         now=finished_at,
     )
+    except BatchClosedError:
+        # A close+cleanup raced the in-flight extraction: the fenced write
+        # refused the result, so the just-created crop must not be orphaned
+        # on a batch whose cleanup snapshot already ran (#726).
+        try:
+            storage.delete_object(settings.s3_bucket, crop_object_key)
+        except StorageObjectNotFoundError:
+            pass
+        logger.info(
+            "Discarding extraction result for %s: batch closed during extraction",
+            item_id,
+        )
+        return
     if not saved:
         logger.info(
             "Discarding extraction result for %s: lease no longer owned",

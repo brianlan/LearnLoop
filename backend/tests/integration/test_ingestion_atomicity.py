@@ -314,6 +314,18 @@ async def test_concurrent_create_batch_transactions_leave_single_active(
     results = await asyncio.gather(_create(), _create(), _create())
     assert len({str(batch["_id"]) for batch in results}) == 3
 
+    # Exactly three well-formed batch documents: the per-user claim never
+    # leaks into the batch collection (#726 review).
+    all_batches = (
+        await real_database[INGESTION_BATCHES_COLLECTION]
+        .find({"userId": user_id})
+        .to_list(length=None)
+    )
+    assert len(all_batches) == 3
+    assert all(
+        batch.get("status") in {"active", "expired"} and batch.get("expiresAt")
+        for batch in all_batches
+    )
     actives = (
         await real_database[INGESTION_BATCHES_COLLECTION]
         .find({"userId": user_id, "status": "active"})
@@ -326,6 +338,12 @@ async def test_concurrent_create_batch_transactions_leave_single_active(
         .to_list(length=None)
     )
     assert len(superseded) == 2
+
+    claim = await real_database["ingestion_batch_owners"].find_one(
+        {"_id": str(user_id)}
+    )
+    assert claim is not None
+    assert claim["activeBatchId"] is not None
 
 
 @pytest.mark.asyncio
