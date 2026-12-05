@@ -472,38 +472,61 @@ async def start_image_detection(
     user_id: Any,
     image_id: str,
     *,
+    lease_until: datetime,
     now: datetime,
-) -> None:
+) -> str | None:
+    """Claim an image for detection and return its fresh detect token.
+
+    Uploaded, detect-failed, or lease-expired images can be claimed; an
+    image with a live detection lease stays with its owner, and terminal
+    (committed/deleted) images never match. ``None`` means no claim.
+    """
     await _load_batch_for_update(database, batch_id, user_id)
 
-    # Only images whose current state legally transitions to DETECTING; a
-    # deleted/committed image can never be re-entered by a late detection
-    # start, so a lost race is a silent no-op.
-    await _collection(database).update_one(
+    detect_token = uuid4().hex
+    result = await _collection(database).update_one(
         {
             "_id": _object_id(batch_id),
             "userId": user_id,
             "images": {
                 "$elemMatch": {
                     "imageId": image_id,
-                    "status": {
-                        "$in": [
-                            ImageState.UPLOADED.value,
-                            ImageState.DETECT_FAILED.value,
-                        ]
-                    },
+                    "$or": [
+                        {
+                            "status": {
+                                "$in": [
+                                    ImageState.UPLOADED.value,
+                                    ImageState.DETECT_FAILED.value,
+                                ]
+                            }
+                        },
+                        {
+                            # An interrupted detection whose lease elapsed (or
+                            # a legacy row without one) is re-claimable (#727).
+                            "status": ImageState.DETECTING.value,
+                            "$or": [
+                                {"detection.detectLeaseUntil": {"$lte": now}},
+                                {"detection.detectLeaseUntil": {"$exists": False}},
+                            ],
+                        },
+                    ],
                 }
             },
         },
         {
             "$set": {
                 "images.$.status": ImageState.DETECTING.value,
+                "images.$.detection.detectToken": detect_token,
+                "images.$.detection.detectLeaseUntil": lease_until,
                 "images.$.updatedAt": now,
                 "updatedAt": now,
             },
             "$inc": {"revision": 1},
         },
     )
+    if result.modified_count == 0:
+        return None
+    return detect_token
 
 
 async def save_image_detection_success(
@@ -516,13 +539,14 @@ async def save_image_detection_success(
     boxes: list[dict[str, Any]],
     model: str,
     raw_provider_response: dict[str, Any] | None,
+    detect_token: str,
     now: datetime,
 ) -> None:
     await _load_batch_for_update(database, batch_id, user_id)
 
     # The result may only land on the image the detection request started
-    # from; if delete (or a commit) won the race, the write matches nothing
-    # and the stale result is discarded instead of resurrecting the image.
+    # from: the DETECTING status plus the claim's detect token fence out a
+    # delete, a commit, or a newer retry that re-claimed the image (#727).
     await _collection(database).update_one(
         {
             "_id": _object_id(batch_id),
@@ -531,6 +555,7 @@ async def save_image_detection_success(
                 "$elemMatch": {
                     "imageId": image_id,
                     "status": ImageState.DETECTING.value,
+                    "detection.detectToken": detect_token,
                 }
             },
         },
@@ -561,12 +586,13 @@ async def save_image_detection_failure(
     *,
     failure_code: str,
     failure_message: str,
+    detect_token: str,
     now: datetime,
 ) -> None:
     await _load_batch_for_update(database, batch_id, user_id)
 
     # Same ownership rule as the success write: only the in-flight DETECTING
-    # image can be marked failed.
+    # image holding this claim's token can be marked failed.
     await _collection(database).update_one(
         {
             "_id": _object_id(batch_id),
@@ -575,6 +601,7 @@ async def save_image_detection_failure(
                 "$elemMatch": {
                     "imageId": image_id,
                     "status": ImageState.DETECTING.value,
+                    "detection.detectToken": detect_token,
                 }
             },
         },
@@ -593,6 +620,89 @@ async def save_image_detection_failure(
             "$inc": {"revision": 1},
         },
     )
+
+
+
+
+def is_detection_lease_valid(lease_until: Any, *, now: datetime) -> bool:
+    """True while an in-flight detection lease still holds (#727).
+
+    PyMongo decodes BSON dates as timezone-naive UTC while the fakes keep
+    the stored aware value, so normalize before comparing against the
+    aware clock. A missing or non-datetime lease is a legacy row that
+    never holds.
+    """
+    if not isinstance(lease_until, datetime):
+        return False
+    if lease_until.tzinfo is None:
+        lease_until = lease_until.replace(tzinfo=UTC)
+    return lease_until > now
+
+
+async def recover_stale_image_detections(
+    database: Any,
+    batch_id: str | ObjectId,
+    user_id: Any,
+    *,
+    now: datetime,
+) -> int:
+    """Mark lease-expired DETECTING images as retryable failures (#727).
+
+    An image whose detection lease elapsed (or a legacy row without a lease)
+    can never receive its guarded result anymore; recovering it to
+    ``detect-failed`` lets reads and retries offer one-click re-detection
+    instead of waiting forever. Returns the number of recovered images.
+    """
+    batch = await _load_batch_for_update(database, batch_id, user_id)
+
+    recovered = 0
+    for image in batch.get("images", []):
+        if image.get("status") != ImageState.DETECTING.value:
+            continue
+        detection = image.get("detection") or {}
+        lease_until = detection.get("detectLeaseUntil")
+        if is_detection_lease_valid(lease_until, now=now):
+            continue
+        # Fence on the exact stale lease (or its absence) so a concurrent
+        # re-claim with a fresh token cannot be clobbered.
+        if lease_until is not None:
+            lease_filter: dict[str, Any] = {"detection.detectLeaseUntil": lease_until}
+        else:
+            lease_filter = {"detection.detectLeaseUntil": {"$exists": False}}
+        result = await _collection(database).update_one(
+            {
+                "_id": _object_id(batch_id),
+                "userId": user_id,
+                # A batch closed concurrently (e.g. superseded by Create)
+                # must not be modified by a stale recovery (#727).
+                "status": BatchState.ACTIVE.value,
+                "images": {
+                    "$elemMatch": {
+                        "imageId": image["imageId"],
+                        "status": ImageState.DETECTING.value,
+                        **lease_filter,
+                    }
+                },
+            },
+            {
+                "$set": {
+                    "images.$.status": ImageState.DETECT_FAILED.value,
+                    "images.$.detection": {
+                        "model": None,
+                        "rawProviderResponse": None,
+                        "failureCode": "detection-lease-expired",
+                        "failureMessage": (
+                            "Detection was interrupted before it finished; run Detect again."
+                        ),
+                    },
+                    "images.$.updatedAt": now,
+                    "updatedAt": now,
+                },
+                "$inc": {"revision": 1},
+            },
+        )
+        recovered += result.modified_count
+    return recovered
 
 
 async def extend_batch_expiry(

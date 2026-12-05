@@ -37,6 +37,8 @@ from app.infrastructure.ingestion.repository import (
     mark_item_deleted,
     reserve_items_for_original_submit,
     reset_item_for_retry,
+    recover_stale_image_detections,
+    is_detection_lease_valid,
     save_image_boxes_and_subject,
     save_image_detection_failure,
     save_image_detection_success,
@@ -563,7 +565,14 @@ async def test_start_image_detection_sets_image_to_detecting(
 ) -> None:
     batch, image = await _batch_with_image(database, user_id, settings)
 
-    await start_image_detection(database, batch["_id"], user_id, image["imageId"], now=NOW)
+    await start_image_detection(
+        database,
+        batch["_id"],
+        user_id,
+        image["imageId"],
+        lease_until=NOW + timedelta(seconds=60),
+        now=NOW,
+    )
 
     loaded = await get_batch(database, batch["_id"], user_id)
     assert loaded is not None
@@ -571,8 +580,10 @@ async def test_start_image_detection_sets_image_to_detecting(
     stored = loaded["images"][0]
     assert stored["status"] == ImageState.DETECTING.value
     assert stored["updatedAt"] == NOW
-    # Untouched fields are preserved.
-    assert stored["detection"]["failureCode"] is None
+    # The claim is tracked with a token and lease; untouched fields survive.
+    assert stored["detection"]["detectToken"]
+    assert stored["detection"]["detectLeaseUntil"] == NOW + timedelta(seconds=60)
+    assert stored["detection"].get("failureCode") is None
     assert stored["boxes"] == []
 
 
@@ -582,13 +593,22 @@ async def test_save_image_detection_success_sets_ready_with_detection_payload(
 ) -> None:
     batch, image = await _batch_with_image(database, user_id, settings)
     # The legal flow: detection must be in flight before a result can land.
-    await start_image_detection(database, batch["_id"], user_id, image["imageId"], now=NOW)
+    detect_token = await start_image_detection(
+        database,
+        batch["_id"],
+        user_id,
+        image["imageId"],
+        lease_until=NOW + timedelta(seconds=60),
+        now=NOW,
+    )
+    assert detect_token is not None
     boxes = [{"x": 1, "y": 2, "w": 3, "h": 4}]
     raw = {"provider": "resp"}
 
     await save_image_detection_success(
         database, batch["_id"], user_id, image["imageId"],
-        subject="math", boxes=boxes, model="vlm-1", raw_provider_response=raw, now=NOW,
+        subject="math", boxes=boxes, model="vlm-1", raw_provider_response=raw,
+        detect_token=detect_token, now=NOW,
     )
 
     loaded = await get_batch(database, batch["_id"], user_id)
@@ -612,11 +632,20 @@ async def test_save_image_detection_failure_sets_detect_failed_with_detection_pa
 ) -> None:
     batch, image = await _batch_with_image(database, user_id, settings)
     # The legal flow: detection must be in flight before a failure can land.
-    await start_image_detection(database, batch["_id"], user_id, image["imageId"], now=NOW)
+    detect_token = await start_image_detection(
+        database,
+        batch["_id"],
+        user_id,
+        image["imageId"],
+        lease_until=NOW + timedelta(seconds=60),
+        now=NOW,
+    )
+    assert detect_token is not None
 
     await save_image_detection_failure(
         database, batch["_id"], user_id, image["imageId"],
-        failure_code="VLM_FAILED", failure_message="boom", now=NOW,
+        failure_code="VLM_FAILED", failure_message="boom",
+        detect_token=detect_token, now=NOW,
     )
 
     loaded = await get_batch(database, batch["_id"], user_id)
@@ -630,6 +659,185 @@ async def test_save_image_detection_failure_sets_detect_failed_with_detection_pa
     }
     assert stored["updatedAt"] == NOW
     assert loaded["updatedAt"] == NOW
+
+
+@pytest.mark.asyncio
+async def test_start_image_detection_reclaims_only_lease_expired_detecting(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch, image = await _batch_with_image(database, user_id, settings)
+
+    live_token = await start_image_detection(
+        database,
+        batch["_id"],
+        user_id,
+        image["imageId"],
+        lease_until=NOW + timedelta(seconds=60),
+        now=NOW,
+    )
+    assert live_token is not None
+
+    # A live lease keeps its owner; a retry cannot steal the claim.
+    assert (
+        await start_image_detection(
+            database,
+            batch["_id"],
+            user_id,
+            image["imageId"],
+            lease_until=NOW + timedelta(seconds=90),
+            now=NOW + timedelta(seconds=1),
+        )
+        is None
+    )
+
+    # Once the lease expires, the interrupted claim is re-claimable.
+    retry_token = await start_image_detection(
+        database,
+        batch["_id"],
+        user_id,
+        image["imageId"],
+        lease_until=NOW + timedelta(seconds=120),
+        now=NOW + timedelta(seconds=61),
+    )
+    assert retry_token is not None and retry_token != live_token
+    stored = (await get_batch(database, batch["_id"], user_id))["images"][0]
+    assert stored["detection"]["detectToken"] == retry_token
+
+    # Terminal images can never be claimed again.
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"images.0.status": ImageState.COMMITTED.value}},
+    )
+    assert (
+        await start_image_detection(
+            database,
+            batch["_id"],
+            user_id,
+            image["imageId"],
+            lease_until=NOW + timedelta(seconds=120),
+            now=NOW + timedelta(seconds=62),
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_detection_results_reject_stale_detect_token(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch, image = await _batch_with_image(database, user_id, settings)
+    stale_token = await start_image_detection(
+        database,
+        batch["_id"],
+        user_id,
+        image["imageId"],
+        lease_until=NOW + timedelta(seconds=1),
+        now=NOW,
+    )
+    assert stale_token is not None
+
+    # A retry re-claims the expired lease with a fresh token.
+    fresh_token = await start_image_detection(
+        database,
+        batch["_id"],
+        user_id,
+        image["imageId"],
+        lease_until=NOW + timedelta(seconds=60),
+        now=NOW + timedelta(seconds=2),
+    )
+    assert fresh_token is not None and fresh_token != stale_token
+
+    # The stale attempt's writes must not land on the newer claim.
+    await save_image_detection_success(
+        database, batch["_id"], user_id, image["imageId"],
+        subject="math", boxes=[{"x": 1, "y": 1, "w": 2, "h": 2}],
+        model="vlm", raw_provider_response={},
+        detect_token=stale_token, now=NOW + timedelta(seconds=3),
+    )
+    await save_image_detection_failure(
+        database, batch["_id"], user_id, image["imageId"],
+        failure_code="LATE", failure_message="stale attempt",
+        detect_token=stale_token, now=NOW + timedelta(seconds=3),
+    )
+    stored = (await get_batch(database, batch["_id"], user_id))["images"][0]
+    assert stored["status"] == ImageState.DETECTING.value
+    assert stored["boxes"] == []
+    assert stored["detection"]["detectToken"] == fresh_token
+
+    # The fresh claim's write still lands.
+    await save_image_detection_success(
+        database, batch["_id"], user_id, image["imageId"],
+        subject="math", boxes=[{"x": 1, "y": 1, "w": 2, "h": 2}],
+        model="vlm", raw_provider_response={},
+        detect_token=fresh_token, now=NOW + timedelta(seconds=4),
+    )
+    stored = (await get_batch(database, batch["_id"], user_id))["images"][0]
+    assert stored["status"] == ImageState.READY.value
+
+
+@pytest.mark.asyncio
+async def test_recovery_marks_lease_expired_and_legacy_detecting_failed(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch, image = await _batch_with_image(database, user_id, settings)
+    second_image = await add_source_image(
+        database, batch["_id"], user_id, _source_image(), order=1, now=NOW
+    )
+
+    # Image 0: an expired lease; image 1: a legacy row without any lease.
+    expired_token = await start_image_detection(
+        database,
+        batch["_id"],
+        user_id,
+        image["imageId"],
+        lease_until=NOW + timedelta(seconds=60),
+        now=NOW,
+    )
+    assert expired_token is not None
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {
+            "$set": {
+                "images.1.status": ImageState.DETECTING.value,
+                "images.1.updatedAt": NOW,
+                "updatedAt": NOW,
+            },
+            "$inc": {"revision": 1},
+        },
+    )
+
+    recovered = await recover_stale_image_detections(
+        database, batch["_id"], user_id, now=NOW + timedelta(seconds=61)
+    )
+    assert recovered == 2
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded["images"][0]["status"] == ImageState.DETECT_FAILED.value
+    assert loaded["images"][0]["detection"]["failureCode"] == "detection-lease-expired"
+    assert loaded["images"][1]["status"] == ImageState.DETECT_FAILED.value
+
+
+@pytest.mark.asyncio
+async def test_recovery_keeps_live_lease_detecting(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch, image = await _batch_with_image(database, user_id, settings)
+    live_token = await start_image_detection(
+        database,
+        batch["_id"],
+        user_id,
+        image["imageId"],
+        lease_until=NOW + timedelta(seconds=3600),
+        now=NOW,
+    )
+    assert live_token is not None
+
+    recovered = await recover_stale_image_detections(
+        database, batch["_id"], user_id, now=NOW + timedelta(seconds=61)
+    )
+    assert recovered == 0
+    stored = (await get_batch(database, batch["_id"], user_id))["images"][0]
+    assert stored["status"] == ImageState.DETECTING.value
+    assert stored["detection"]["detectToken"] == live_token
 
 
 @pytest.mark.asyncio
@@ -1296,7 +1504,14 @@ async def test_missing_batch_raises_value_error(
     missing_batch_id = ObjectId()
 
     with pytest.raises(ValueError, match="Batch not found"):
-        await start_image_detection(database, missing_batch_id, user_id, "img-1", now=NOW)
+        await start_image_detection(
+            database,
+            missing_batch_id,
+            user_id,
+            "img-1",
+            lease_until=NOW + timedelta(seconds=60),
+            now=NOW,
+        )
 
     with pytest.raises(ValueError, match="Batch not found"):
         await save_item_extraction_success(
@@ -1753,7 +1968,6 @@ async def test_extend_batch_expiry_overlapping_writes_keep_latest(
     batch = await create_batch(database, user_id, settings, now=NOW)
     coll = database[INGESTION_BATCHES_COLLECTION]
     real_update_one = coll.update_one
-    older_candidate = NOW + timedelta(seconds=30, hours=1)
     newer_candidate = NOW + timedelta(seconds=60, hours=1)
     fired = {"once": False}
 
@@ -1779,3 +1993,19 @@ async def test_extend_batch_expiry_overlapping_writes_keep_latest(
 
     stored = await get_batch(database, batch["_id"], user_id)
     assert stored["expiresAt"] == newer_candidate
+
+
+def test_is_detection_lease_valid_normalizes_naive_bson_dates() -> None:
+    """PyMongo-decoded leases (naive UTC) compare safely against now (#727)."""
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    assert is_detection_lease_valid(
+        datetime(2026, 1, 1, 12, 1, tzinfo=UTC), now=now
+    )
+    assert is_detection_lease_valid(datetime(2026, 1, 1, 12, 1), now=now)
+    assert not is_detection_lease_valid(
+        datetime(2026, 1, 1, 11, 59, tzinfo=UTC), now=now
+    )
+    assert not is_detection_lease_valid(datetime(2026, 1, 1, 11, 59), now=now)
+    # Legacy rows without a parsable lease never hold.
+    assert not is_detection_lease_valid(None, now=now)
+    assert not is_detection_lease_valid("soon", now=now)

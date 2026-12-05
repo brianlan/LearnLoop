@@ -29,7 +29,6 @@ import type {
   IngestionMode,
   VariationOriginalPayload,
 } from "@/types/bulkIngestion";
-import { expandBoxWithMargins } from "@/utils/boxGeometry";
 import { BulkUploadStep } from "./BulkUploadStep";
 import { BulkDetectStep } from "./BulkDetectStep";
 import { BulkReviewStep } from "./BulkReviewStep";
@@ -326,39 +325,10 @@ export function BulkIngestionWizard({
       if (!batch) return;
       setError("");
       try {
+        // Boxes arrive margin-expanded from the backend (#727): no follow-up
+        // PATCH is needed and already-expanded boxes are never re-expanded.
         const response = await detectImageBoxes(batch.id, imageId);
-        const detectedImage = response.batch.images.find(
-          (image) => image.imageId === imageId,
-        );
-        const imageWidth = detectedImage?.sourceImage?.width;
-        const imageHeight = detectedImage?.sourceImage?.height;
-
-        if (
-          detectedImage &&
-          detectedImage.status === "ready" &&
-          detectedImage.boxes.length > 0 &&
-          typeof imageWidth === "number" &&
-          typeof imageHeight === "number"
-        ) {
-          const expandedBoxes = detectedImage.boxes.map((box) =>
-            expandBoxWithMargins(box, imageWidth, imageHeight),
-          );
-          try {
-            const saveResponse = await saveImageBoxes(
-              batch.id,
-              imageId,
-              expandedBoxes,
-              detectedImage.subject,
-            );
-            setBatchAndStep(saveResponse.batch);
-          } catch (saveErr) {
-            // Retain the unexpanded detection response and surface the save error.
-            setBatchAndStep(response.batch);
-            await handleMutationError(saveErr, "Failed to save expanded boxes");
-          }
-        } else {
-          setBatchAndStep(response.batch);
-        }
+        setBatchAndStep(response.batch);
       } catch (err) {
         await handleMutationError(err, "Failed to detect boxes");
       }
@@ -807,6 +777,7 @@ export function BulkIngestionWizard({
             onSaveBoxes={handleSaveBoxes}
             onCommit={handleCommit}
             onDelete={handleDeleteImage}
+            onRefresh={handleRefreshBatch}
           />
         )}
 
