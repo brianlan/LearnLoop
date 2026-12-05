@@ -592,6 +592,72 @@ async def save_image_detection_failure(
     )
 
 
+async def extend_batch_expiry(
+    database: Any,
+    batch_id: str | ObjectId,
+    user_id: Any,
+    *,
+    now: datetime,
+    ttl_seconds: float,
+) -> None:
+    """Slide an active batch's expiry forward on user activity (#728).
+
+    ``expiresAt`` becomes ``max(existing, now + ttl)`` so an actively worked
+    batch never expires mid-session while a truly abandoned batch still
+    expires naturally. Only ACTIVE rows match, so an already-expired batch
+    is never resurrected. ``$set`` (not ``$max``) keeps FakeCollection and
+    MongoDB behavior identical.
+    """
+    batch = await _collection(database).find_one(
+        {"_id": _object_id(batch_id), "userId": user_id}
+    )
+    if batch is None or batch.get("status") != BatchState.ACTIVE.value:
+        return
+    expires_at = batch.get("expiresAt")
+    candidate = now + timedelta(seconds=ttl_seconds)
+    if expires_at is not None and expires_at > candidate:
+        return
+    await _collection(database).update_one(
+        {
+            "_id": _object_id(batch_id),
+            "userId": user_id,
+            "status": BatchState.ACTIVE.value,
+        },
+        {"$set": {"expiresAt": candidate}},
+    )
+
+
+async def get_latest_expired_unfinished_batch_for_user(
+    database: Any,
+    user_id: Any,
+    *,
+    now: datetime,
+) -> Document | None:
+    """The user's newest non-deleted batch if it expired unfinished (#728).
+
+    Unfinished means not ``completed`` and never closed by the user
+    (``closedReason`` from #726). An ACTIVE batch that passed its
+    ``expiresAt`` but has not been cleaned up yet counts as expired too.
+    """
+    newest = await _collection(database).find_one(
+        {"userId": user_id, "status": {"$ne": BatchState.DELETED.value}},
+        sort=[("updatedAt", DESCENDING), ("createdAt", DESCENDING)],
+    )
+    if newest is None or newest.get("closedReason") is not None:
+        return None
+    status = newest.get("status")
+    if status == BatchState.COMPLETED.value:
+        return None
+    if status == BatchState.EXPIRED.value:
+        return newest
+    if status == BatchState.ACTIVE.value:
+        expires_at = newest.get("expiresAt")
+        if expires_at is not None and expires_at > now:
+            return None
+        return newest
+    return None
+
+
 async def save_image_boxes_and_subject(
     database: Any,
     batch_id: str | ObjectId,

@@ -267,6 +267,45 @@ describe("BulkIngestionWizard", () => {
     expect(screen.getByTestId("bulk-wizard-create-batch")).toBeInTheDocument();
   });
 
+  it("shows an expiration notice for an expired unfinished batch and clears it on create", async () => {
+    mocks.getActiveBatch.mockRejectedValue(
+      new ApiError("No active batch found", 404, "NOT_FOUND", {
+        reason: "BATCH_EXPIRED",
+        expiredAt: "2026-12-04T00:00:00Z",
+      }),
+    );
+    mocks.createBatch.mockResolvedValue({
+      batch: makeBatch({ id: "batch-new" }),
+    });
+
+    render(<BulkIngestionWizard />);
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-upload-expired-notice")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("bulk-wizard-create-batch"));
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-upload-input")).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByTestId("bulk-upload-expired-notice"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows no expiration notice for a plain 404", async () => {
+    mocks.getActiveBatch.mockRejectedValue(
+      new ApiError("No active batch found", 404, "NOT_FOUND"),
+    );
+
+    render(<BulkIngestionWizard />);
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-create-batch")).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByTestId("bulk-upload-expired-notice"),
+    ).not.toBeInTheDocument();
+  });
+
   it("creates a variant batch with the selected mode", async () => {
     mocks.getActiveBatch.mockRejectedValue(
       new ApiError("No active batch found", 404, "NOT_FOUND"),

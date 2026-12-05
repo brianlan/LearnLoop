@@ -30,6 +30,8 @@ from app.infrastructure.ingestion.repository import (
     abandon_batch,
     commit_image_boxes,
     complete_variant_batch_if_all_submitted,
+    extend_batch_expiry,
+    get_latest_expired_unfinished_batch_for_user,
     supersede_active_batches_for_user,
     delete_batch_image,
     mark_item_deleted,
@@ -1489,3 +1491,117 @@ async def test_backfill_variation_failure_kinds_ignores_non_variant_and_pass() -
     database[INGESTION_BATCHES_COLLECTION].seed(batch, pass_batch)
 
     assert await backfill_variation_failure_kinds(database) == 0
+
+
+@pytest.mark.asyncio
+async def test_extend_batch_expiry_slides_only_forward(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch = await create_batch(database, user_id, settings, now=NOW)
+    original = (await get_batch(database, batch["_id"], user_id))["expiresAt"]
+
+    # An earlier candidate never reduces an existing later expiry.
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW + timedelta(seconds=10), ttl_seconds=60
+    )
+    assert (await get_batch(database, batch["_id"], user_id))["expiresAt"] == original
+
+    # Later activity slides the expiry to activity time + ttl.
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW + timedelta(hours=2), ttl_seconds=3600
+    )
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded["expiresAt"] == NOW + timedelta(hours=2, seconds=3600)
+
+
+@pytest.mark.asyncio
+async def test_extend_batch_expiry_never_resurrects_expired_batch(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch = await create_batch(database, user_id, settings, now=NOW)
+    original = (await get_batch(database, batch["_id"], user_id))["expiresAt"]
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"status": BatchState.EXPIRED.value}},
+    )
+
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW + timedelta(hours=1), ttl_seconds=3600
+    )
+
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded["status"] == BatchState.EXPIRED.value
+    assert loaded["expiresAt"] == original
+
+
+@pytest.mark.asyncio
+async def test_latest_expired_unfinished_batch_discrimination(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch = await create_batch(database, user_id, settings, now=NOW)
+
+    def _expires_within(seconds: int) -> datetime:
+        return NOW + timedelta(seconds=seconds)
+
+    # Active and unexpired: not an expiration notice candidate.
+    assert (
+        await get_latest_expired_unfinished_batch_for_user(
+            database, user_id, now=_expires_within(-1)
+        )
+        is None
+    )
+
+    # Active but past expiresAt (pre-cleanup) counts as expired.
+    found = await get_latest_expired_unfinished_batch_for_user(
+        database, user_id, now=_expires_within(86500)
+    )
+    assert found is not None and found["_id"] == batch["_id"]
+
+    # Explicitly expired: candidate.
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"status": BatchState.EXPIRED.value, "updatedAt": NOW}},
+    )
+    found = await get_latest_expired_unfinished_batch_for_user(
+        database, user_id, now=_expires_within(86500)
+    )
+    assert found is not None and found["_id"] == batch["_id"]
+
+    # User-closed batches (closedReason from #726) never notify.
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"closedReason": "abandoned"}},
+    )
+    assert (
+        await get_latest_expired_unfinished_batch_for_user(
+            database, user_id, now=_expires_within(86500)
+        )
+        is None
+    )
+
+    # Completed batches never notify.
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"status": BatchState.COMPLETED.value, "closedReason": None}},
+    )
+    assert (
+        await get_latest_expired_unfinished_batch_for_user(
+            database, user_id, now=_expires_within(86500)
+        )
+        is None
+    )
+
+    # Deleted batches are skipped: an older expired unfinished batch notifies.
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"status": BatchState.EXPIRED.value}},
+    )
+    later_batch = await create_batch(database, user_id, settings, now=NOW + timedelta(hours=1))
+    await database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": later_batch["_id"]},
+        {"$set": {"status": BatchState.DELETED.value, "updatedAt": NOW + timedelta(hours=2)}},
+    )
+    found = await get_latest_expired_unfinished_batch_for_user(
+        database, user_id, now=_expires_within(172000)
+    )
+    assert found is not None and found["_id"] == batch["_id"]

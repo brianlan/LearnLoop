@@ -148,6 +148,9 @@ export function BulkIngestionWizard({
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string>("");
   const [uploadError, setUploadError] = useState<string>("");
+  // The user's latest unfinished batch expired by inactivity (#728): shown
+  // above the Create form until a new batch is created or it is dismissed.
+  const [expiredNotice, setExpiredNotice] = useState(false);
   // Close-failure stays beside the Start-a-new-batch button so the button
   // remains available for retry (a global error would replace the view).
   const [closeError, setCloseError] = useState<string>("");
@@ -228,6 +231,7 @@ export function BulkIngestionWizard({
           setBatch(null);
           setStep("upload");
           setError("");
+          setExpiredNotice(err.details?.reason === "BATCH_EXPIRED");
         } else {
           setError(err instanceof Error ? err.message : "Failed to load batch");
         }
@@ -248,6 +252,7 @@ export function BulkIngestionWizard({
     setUploadError("");
     try {
       const response = await createBatch(mode);
+      setExpiredNotice(false);
       setBatchAndStep(response.batch);
     } catch (err) {
       if (isSubmissionInProgressError(err)) {
@@ -786,6 +791,8 @@ export function BulkIngestionWizard({
             isLoading={isLoading}
             error={uploadError}
             mode={mode}
+            expiredNotice={expiredNotice}
+            onDismissExpiredNotice={() => setExpiredNotice(false)}
             onModeChange={setMode}
             onCreateBatch={handleCreateBatch}
             onUpload={handleUploadFiles}

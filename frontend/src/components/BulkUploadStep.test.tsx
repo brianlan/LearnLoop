@@ -193,3 +193,46 @@ describe("BulkUploadStep", () => {
     );
   });
 });
+
+describe("BulkUploadStep expiration notice (#728)", () => {
+  it("renders a dismissible expiration notice above the create form", () => {
+    const onDismissExpiredNotice = vi.fn();
+    render(
+      <BulkUploadStep
+        batch={null}
+        isLoading={false}
+        mode="original"
+        onModeChange={() => {}}
+        onCreateBatch={() => {}}
+        onUpload={() => {}}
+        expiredNotice
+        onDismissExpiredNotice={onDismissExpiredNotice}
+      />,
+    );
+
+    expect(screen.getByTestId("bulk-upload-expired-notice")).toHaveTextContent(
+      "expired",
+    );
+    fireEvent.click(
+      screen.getByTestId("bulk-upload-expired-notice-dismiss"),
+    );
+    expect(onDismissExpiredNotice).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders no expiration notice by default", () => {
+    render(
+      <BulkUploadStep
+        batch={null}
+        isLoading={false}
+        mode="original"
+        onModeChange={() => {}}
+        onCreateBatch={() => {}}
+        onUpload={() => {}}
+      />,
+    );
+
+    expect(
+      screen.queryByTestId("bulk-upload-expired-notice"),
+    ).not.toBeInTheDocument();
+  });
+});

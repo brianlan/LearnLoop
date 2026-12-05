@@ -38,8 +38,10 @@ from app.infrastructure.ingestion.repository import (
     create_batch as create_batch_repo,
     delete_batch_image,
     edit_variation_candidate,
+    extend_batch_expiry,
     get_active_batch_for_user,
     get_batch,
+    get_latest_expired_unfinished_batch_for_user,
     is_batch_expired,
     mark_item_deleted,
     renew_submit_reservation,
@@ -81,6 +83,7 @@ from app.presentation.deps import (
     HelperVLMDependency,
     SettingsDependency,
     StorageDependency,
+    get_app_settings,
 )
 from app.presentation.bulk_serialization import (
     BatchResponse,
@@ -157,6 +160,8 @@ async def _load_owned_batch(
     database: Any,
     batch_id: str,
     user_id: Any,
+    *,
+    extend_expiry: bool = True,
 ) -> Document:
     parse_object_id(batch_id, resource_name="Batch")
     batch = await get_batch(database, batch_id, user_id)
@@ -166,6 +171,16 @@ async def _load_owned_batch(
         raise ApiError(409, "BATCH_EXPIRED", "Batch has expired")
     if batch["status"] != BatchState.ACTIVE.value:
         raise ApiError(409, "INVALID_BATCH_STATE", "Batch is not active")
+    if extend_expiry:
+        # Interactive mutations slide the TTL forward (#728); the loader has
+        # already rejected expired batches, so this never resurrects one.
+        await extend_batch_expiry(
+            database,
+            batch_id,
+            user_id,
+            now=datetime.now(UTC),
+            ttl_seconds=get_app_settings().bulk_ingestion_batch_ttl_seconds,
+        )
     return batch
 
 
@@ -301,6 +316,25 @@ async def get_active_batch(
 ) -> BatchResponse:
     batch = await get_active_batch_for_user(database, user["_id"])
     if batch is None:
+        # A generic 404 stays backward compatible; a most-recent unfinished
+        # batch that expired by inactivity adds machine-readable details so
+        # the wizard can show an expiration notice (#728).
+        latest = await get_latest_expired_unfinished_batch_for_user(
+            database, user["_id"], now=datetime.now(UTC)
+        )
+        if latest is not None:
+            expired_at = latest.get("expiresAt")
+            raise ApiError(
+                404,
+                "NOT_FOUND",
+                "No active batch found",
+                details={
+                    "reason": "BATCH_EXPIRED",
+                    "expiredAt": (
+                        expired_at.isoformat() if expired_at is not None else None
+                    ),
+                },
+            )
         raise ApiError(404, "NOT_FOUND", "No active batch found")
     return BatchResponse(**serialize_batch(batch))
 
@@ -1320,7 +1354,10 @@ async def stream_source_image(
     user: CurrentUserDependency,
     storage: StorageDependency,
 ) -> StreamingResponse:
-    batch = await _load_owned_batch(database, batch_id, user["_id"])
+    # Reads never slide the TTL (#728).
+    batch = await _load_owned_batch(
+        database, batch_id, user["_id"], extend_expiry=False
+    )
     image = _find_image_or_404(batch, image_id)
     source_image = dict(image.get("sourceImage") or {})
     return stream_storage_metadata(
@@ -1339,7 +1376,10 @@ async def stream_item_crop(
     user: CurrentUserDependency,
     storage: StorageDependency,
 ) -> StreamingResponse:
-    batch = await _load_owned_batch(database, batch_id, user["_id"])
+    # Reads never slide the TTL (#728).
+    batch = await _load_owned_batch(
+        database, batch_id, user["_id"], extend_expiry=False
+    )
     item = _find_item_or_404(batch, item_id)
     crop = dict(item.get("crop") or {})
     return stream_storage_metadata(

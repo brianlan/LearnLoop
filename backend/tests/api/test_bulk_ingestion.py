@@ -5022,3 +5022,160 @@ async def test_variant_submit_cleanup_between_admissions_maps_missing_crop(
     assert await database["problems"].count_documents({}) == 1
     audit_keys = [key for (_, key) in storage.objects if "/problems/audit/" in key]
     assert len(audit_keys) == 1
+
+
+@pytest.mark.asyncio
+async def test_interactive_mutations_slide_batch_expiry(
+    authenticated_bulk_client: AsyncClient,
+    helper_vlm: FakeHelperVLMClient,
+) -> None:
+    """Upload, detect, and save-boxes each push expiresAt forward (#728)."""
+    from datetime import datetime as _datetime
+
+    create_response = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+    original = _datetime.fromisoformat(
+        create_response.json()["batch"]["expiresAt"].replace("Z", "+00:00")
+    )
+
+    upload_response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images",
+        files={"images": ("test.png", make_valid_png_bytes(), "image/png")},
+    )
+    assert upload_response.status_code == 201
+    image_id = upload_response.json()["batch"]["images"][-1]["imageId"]
+    after_upload = _datetime.fromisoformat(
+        upload_response.json()["batch"]["expiresAt"].replace("Z", "+00:00")
+    )
+    assert after_upload > original
+
+    helper_vlm.responses.append(
+        make_detection_result(
+            subject="math",
+            boxes=[ProblemBox(x=0, y=0, width=1, height=1)],
+        )
+    )
+    detect_response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images/{image_id}/detect"
+    )
+    assert detect_response.status_code == 200
+    after_detect = _datetime.fromisoformat(
+        detect_response.json()["batch"]["expiresAt"].replace("Z", "+00:00")
+    )
+    assert after_detect > after_upload
+
+    save_response = await authenticated_bulk_client.patch(
+        f"/api/v1/ingestion-batches/{batch_id}/images/{image_id}",
+        json={"boxes": [{"boxId": "box-1", "x": 0, "y": 0, "width": 1, "height": 1}], "subject": "math"},
+    )
+    assert save_response.status_code == 200
+    after_save = _datetime.fromisoformat(
+        save_response.json()["batch"]["expiresAt"].replace("Z", "+00:00")
+    )
+    assert after_save > after_detect
+
+
+@pytest.mark.asyncio
+async def test_active_404_details_for_expired_unfinished_latest(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    database: FakeDatabase = bulk_app.state.fake_database
+    create_response = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+    await database["ingestion_batches"].update_one(
+        {"_id": ObjectId(batch_id)},
+        {"$set": {"status": "expired", "updatedAt": datetime.now(UTC)}},
+    )
+
+    response = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "NOT_FOUND"
+    details = response.json()["error"]["details"]
+    assert details["reason"] == "BATCH_EXPIRED"
+    assert details["expiredAt"]
+
+
+@pytest.mark.asyncio
+async def test_active_404_details_for_active_batch_expired_in_place(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    database: FakeDatabase = bulk_app.state.fake_database
+    create_response = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+    await database["ingestion_batches"].update_one(
+        {"_id": ObjectId(batch_id)},
+        {"$set": {"expiresAt": datetime.now(UTC) - timedelta(seconds=1)}},
+    )
+
+    response = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["details"]["reason"] == "BATCH_EXPIRED"
+
+
+@pytest.mark.asyncio
+async def test_active_404_plain_for_completed_latest(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    database: FakeDatabase = bulk_app.state.fake_database
+    create_response = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+    await database["ingestion_batches"].update_one(
+        {"_id": ObjectId(batch_id)},
+        {"$set": {"status": "completed", "updatedAt": datetime.now(UTC)}},
+    )
+
+    response = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "NOT_FOUND"
+    assert "details" not in response.json()["error"]
+
+
+@pytest.mark.asyncio
+async def test_active_404_plain_for_abandoned_latest(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    database: FakeDatabase = bulk_app.state.fake_database
+    create_response = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+    abandon_response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/abandon"
+    )
+    assert abandon_response.status_code == 200
+
+    response = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "NOT_FOUND"
+    assert "details" not in response.json()["error"]
+
+
+@pytest.mark.asyncio
+async def test_expired_batch_mutation_returns_409_without_extending(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    database: FakeDatabase = bulk_app.state.fake_database
+    create_response = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+    seeded_expiry = datetime.now(UTC) - timedelta(seconds=1)
+    await database["ingestion_batches"].update_one(
+        {"_id": ObjectId(batch_id)},
+        {"$set": {"expiresAt": seeded_expiry}},
+    )
+
+    upload_response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images",
+        files={"images": ("test.png", make_valid_png_bytes(), "image/png")},
+    )
+    assert upload_response.status_code == 409
+    assert upload_response.json()["error"]["code"] == "BATCH_EXPIRED"
+
+    stored = await database["ingestion_batches"].find_one({"_id": ObjectId(batch_id)})
+    assert stored["expiresAt"] == seeded_expiry
