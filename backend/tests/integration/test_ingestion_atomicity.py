@@ -807,13 +807,20 @@ async def test_late_detection_result_cannot_resurrect_deleted_image(
     image = await add_source_image(
         real_database, batch["_id"], user_id, _source_image(order=0), order=0, now=NOW
     )
-    await start_image_detection(real_database, batch["_id"], user_id, image["imageId"], now=NOW)
+    detect_token = await start_image_detection(
+        real_database,
+        batch["_id"],
+        user_id,
+        image["imageId"],
+        lease_until=NOW + timedelta(seconds=60),
+        now=NOW,
+    )
     await delete_batch_image(real_database, batch["_id"], user_id, image["imageId"], now=NOW)
 
     await save_image_detection_success(
         real_database, batch["_id"], user_id, image["imageId"],
         subject="math", boxes=[{"x": 1, "y": 1, "w": 2, "h": 2}],
-        model="vlm", raw_provider_response={}, now=NOW,
+        model="vlm", raw_provider_response={}, detect_token=detect_token, now=NOW,
     )
 
     final = await get_batch(real_database, batch["_id"], user_id)
@@ -832,12 +839,19 @@ async def test_late_detection_failure_cannot_resurrect_deleted_image(
     image = await add_source_image(
         real_database, batch["_id"], user_id, _source_image(order=0), order=0, now=NOW
     )
-    await start_image_detection(real_database, batch["_id"], user_id, image["imageId"], now=NOW)
+    detect_token = await start_image_detection(
+        real_database,
+        batch["_id"],
+        user_id,
+        image["imageId"],
+        lease_until=NOW + timedelta(seconds=60),
+        now=NOW,
+    )
     await delete_batch_image(real_database, batch["_id"], user_id, image["imageId"], now=NOW)
 
     await save_image_detection_failure(
         real_database, batch["_id"], user_id, image["imageId"],
-        failure_code="X", failure_message="boom", now=NOW,
+        failure_code="X", failure_message="boom", detect_token=detect_token, now=NOW,
     )
 
     final = await get_batch(real_database, batch["_id"], user_id)
@@ -884,7 +898,14 @@ async def test_deleted_image_cannot_restart_detection(
     )
     await delete_batch_image(real_database, batch["_id"], user_id, image["imageId"], now=NOW)
 
-    await start_image_detection(real_database, batch["_id"], user_id, image["imageId"], now=NOW)
+    await start_image_detection(
+        real_database,
+        batch["_id"],
+        user_id,
+        image["imageId"],
+        lease_until=NOW + timedelta(seconds=60),
+        now=NOW,
+    )
 
     final = await get_batch(real_database, batch["_id"], user_id)
     assert final is not None

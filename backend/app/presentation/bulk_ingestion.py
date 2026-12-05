@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, NamedTuple
 
 from fastapi import APIRouter, File, UploadFile
@@ -20,6 +21,7 @@ from app.domain.ingestion import (
     ItemState,
     transition_image_state,
     validate_boxes,
+    expand_boxes_with_margins,
 )
 
 from app.domain.models import ProblemSubject, ProblemType
@@ -51,6 +53,7 @@ from app.infrastructure.ingestion.repository import (
     save_image_boxes_and_subject,
     save_image_detection_failure,
     save_image_detection_success,
+    recover_stale_image_detections,
     start_image_detection,
     submit_items_and_complete_batch,
     undo_item_deletion,
@@ -106,6 +109,10 @@ from app.presentation.variant_submission import (
 
 router = APIRouter(prefix="/ingestion-batches", tags=["bulk-ingestion"])
 
+# Detection lease safety buffer on top of the helper VLM timeout: the lease
+# must outlive the request even if the provider is slow to fail (#727).
+DETECTION_LEASE_BUFFER_SECONDS = 15.0
+
 
 def _find_image_or_404(batch: Document, image_id: str) -> dict[str, Any]:
     for image in batch.get("images", []):
@@ -153,6 +160,39 @@ def _build_variant_clients(settings: Settings):
         raise ApiError(409, exc.code, str(exc)) from exc
 
 
+def _has_stale_detecting_image(batch: Document, now: datetime) -> bool:
+    for image in batch.get("images", []):
+        if image.get("status") != ImageState.DETECTING.value:
+            continue
+        lease_until = (image.get("detection") or {}).get("detectLeaseUntil")
+        if lease_until is None or lease_until <= now:
+            return True
+    return False
+
+
+async def _recover_stale_detections(
+    database: Any,
+    batch: Document,
+    batch_id: str,
+    user_id: Any,
+) -> Document:
+    """Recover interrupted DETECTING images so reads never wait forever (#727).
+
+    An in-flight detection's lease keeps its image ``detecting``; once the
+    lease expires (or is missing on legacy rows), the image recovers to the
+    retryable ``detect-failed`` state and the batch is re-read.
+    """
+    now = datetime.now(UTC)
+    if (
+        batch.get("status") != BatchState.ACTIVE.value
+        or not _has_stale_detecting_image(batch, now)
+    ):
+        return batch
+    if await recover_stale_image_detections(database, batch_id, user_id, now=now):
+        return await get_batch(database, batch_id, user_id) or batch
+    return batch
+
+
 async def _load_owned_batch(
     database: Any,
     batch_id: str,
@@ -166,7 +206,7 @@ async def _load_owned_batch(
         raise ApiError(409, "BATCH_EXPIRED", "Batch has expired")
     if batch["status"] != BatchState.ACTIVE.value:
         raise ApiError(409, "INVALID_BATCH_STATE", "Batch is not active")
-    return batch
+    return await _recover_stale_detections(database, batch, batch_id, user_id)
 
 
 async def _load_owned_batch_for_read(
@@ -178,7 +218,7 @@ async def _load_owned_batch_for_read(
     batch = await get_batch(database, batch_id, user_id)
     if batch is None:
         raise ApiError(404, "NOT_FOUND", "Batch not found")
-    return batch
+    return await _recover_stale_detections(database, batch, batch_id, user_id)
 
 
 class _UploadPayload(NamedTuple):
@@ -416,6 +456,7 @@ async def detect_image_boxes(
     user: CurrentUserDependency,
     s3_storage: StorageDependency,
     vlm: HelperVLMDependency,
+    settings: SettingsDependency,
 ) -> BatchResponse:
     batch = await _load_owned_batch(database, batch_id, user["_id"])
     image = _find_image_or_404(batch, image_id)
@@ -427,72 +468,81 @@ async def detect_image_boxes(
         raise ApiError(
             409, "INVALID_IMAGE_STATE", f"Image cannot be detected: {exc}"
         ) from exc
-    await start_image_detection(
-        database, batch_id, user["_id"], image_id, now=datetime.now(UTC)
+
+    # The claim token fences the result writes: a retry or delete that wins
+    # the race makes the stale attempt's writes match nothing (#727).
+    now = datetime.now(UTC)
+    lease_until = now + timedelta(
+        seconds=settings.helper_vlm_timeout_seconds + DETECTION_LEASE_BUFFER_SECONDS
     )
+    detect_token = await start_image_detection(
+        database, batch_id, user["_id"], image_id, lease_until=lease_until, now=now
+    )
+    if detect_token is None:
+        raise ApiError(
+            409, "INVALID_IMAGE_STATE", "Image cannot be detected: claim rejected"
+        )
 
     source_image = image.get("sourceImage") or {}
-    try:
-        image_bytes = s3_storage.get_object(
-            source_image["bucket"], source_image["objectKey"]
-        )
-    except Exception as exc:
-        logger.exception("Unexpected storage read failure during detection")
-        await save_image_detection_failure(
-            database,
-            batch_id,
-            user["_id"],
-            image_id,
-            failure_code="storage-read-failed",
-            failure_message=str(exc),
-            now=datetime.now(UTC),
-        )
-        updated_batch = await get_batch(database, batch_id, user["_id"])
-        if updated_batch is None:
-            raise ApiError(404, "NOT_FOUND", "Batch not found")
-        return BatchResponse(**serialize_batch(updated_batch))
 
+    async def _detect_and_persist() -> None:
+        try:
+            image_bytes = s3_storage.get_object(
+                source_image["bucket"], source_image["objectKey"]
+            )
+            result = await vlm.detect_problem_boxes(
+                image_base64=base64.b64encode(image_bytes).decode()
+            )
+            detected_boxes = expand_boxes_with_margins(
+                validate_boxes([box.model_dump() for box in result.boxes], None, None),
+                source_image.get("width"),
+                source_image.get("height"),
+            )
+            await save_image_detection_success(
+                database,
+                batch_id,
+                user["_id"],
+                image_id,
+                subject=result.subject,
+                boxes=detected_boxes,
+                model=result.model,
+                raw_provider_response=result.raw_provider_response,
+                detect_token=detect_token,
+                now=datetime.now(UTC),
+            )
+        except BaseVLMError as exc:
+            await save_image_detection_failure(
+                database,
+                batch_id,
+                user["_id"],
+                image_id,
+                failure_code=exc.code,
+                failure_message=exc.args[0],
+                detect_token=detect_token,
+                now=datetime.now(UTC),
+            )
+        except Exception as exc:
+            logger.exception("Unexpected error during box detection")
+            await save_image_detection_failure(
+                database,
+                batch_id,
+                user["_id"],
+                image_id,
+                failure_code="detection-failed",
+                failure_message=str(exc),
+                detect_token=detect_token,
+                now=datetime.now(UTC),
+            )
+
+    # The client may disconnect mid-request (reload/navigation cancels this
+    # handler). The shielded task keeps running so the paid VLM result still
+    # persists ready/detect-failed; a hard process death is covered by the
+    # detection lease recovery (#727).
+    detect_task = asyncio.create_task(_detect_and_persist())
     try:
-        result = await vlm.detect_problem_boxes(
-            image_base64=base64.b64encode(image_bytes).decode()
-        )
-        detected_boxes = validate_boxes(
-            [box.model_dump() for box in result.boxes],
-            None,
-            None,
-        )
-        await save_image_detection_success(
-            database,
-            batch_id,
-            user["_id"],
-            image_id,
-            subject=result.subject,
-            boxes=detected_boxes,
-            model=result.model,
-            raw_provider_response=result.raw_provider_response,
-            now=datetime.now(UTC),
-        )
-    except BaseVLMError as exc:
-        await save_image_detection_failure(
-            database,
-            batch_id,
-            user["_id"],
-            image_id,
-            failure_code=exc.code,
-            failure_message=exc.args[0],
-            now=datetime.now(UTC),
-        )
-    except Exception as exc:
-        logger.exception("Unexpected error during box detection")
-        await save_image_detection_failure(
-            database,
-            batch_id,
-            user["_id"],
-            image_id,
-            failure_code="detection-failed",
-            failure_message=str(exc),
-            now=datetime.now(UTC),
-        )
+        await asyncio.shield(detect_task)
+    except asyncio.CancelledError:
+        raise
 
     updated_batch = await get_batch(database, batch_id, user["_id"])
     if updated_batch is None:

@@ -333,6 +333,7 @@ function handleControl(req, res) {
         state.overrides[body.type].push({
           mode: body.mode,
           remaining: body.remaining ?? 1,
+          delayMs: body.delayMs,
         });
       }
       if (body.variants) {
@@ -383,86 +384,99 @@ function handleChatCompletion(req, res) {
         return;
       }
 
-      if (type === "variant-generator" || type === "variant-validator" || type === "variant-helper") {
-        const role =
-          type === "variant-validator"
-            ? String(body.model || "").includes("validator-2")
-              ? "validator-2"
-              : "validator-1"
-            : type.replace("variant-", "");
-        handleVariantRole(res, role, body);
+      const respond = () => {
+        if (
+          type === "variant-generator" ||
+          type === "variant-validator" ||
+          type === "variant-helper"
+        ) {
+          const role =
+            type === "variant-validator"
+              ? String(body.model || "").includes("validator-2")
+                ? "validator-2"
+                : "validator-1"
+              : type.replace("variant-", "");
+          handleVariantRole(res, role, body);
+          return;
+        }
+
+        switch (type) {
+          case "detection": {
+            const boxes = state.boxes ?? defaultBoxes(body.messages);
+            const payload = {
+              subject: "math",
+              boxes,
+              providerMetadata: {},
+            };
+            sendJson(res, 200, createCompletion(JSON.stringify(payload)));
+            break;
+          }
+          case "classification": {
+            const payload = {
+              subject: "math",
+              confidence: 0.95,
+              reason: "Fake classification sees math symbols.",
+              providerMetadata: {},
+            };
+            sendJson(res, 200, createCompletion(JSON.stringify(payload)));
+            break;
+          }
+          case "grading": {
+            // Grading must be text-only: assert the source crop never leaks in.
+            state.grading.count += 1;
+            const hadImage = messages.some(
+              (m) =>
+                Array.isArray(m.content) &&
+                m.content.some((part) => part.type === "image_url"),
+            );
+            if (hadImage) state.grading.hadImage = true;
+            const payload = {
+              isCorrect: true,
+              feedback: "Fake feedback: correct.",
+              providerMetadata: {},
+            };
+            sendJson(res, 200, createCompletion(JSON.stringify(payload)));
+            break;
+          }
+          case "solution": {
+            const payload = {
+              steps_markdown: "Fake solution steps.",
+              final_answer: "4",
+              level_classification: "primary",
+              providerMetadata: {},
+            };
+            sendJson(res, 200, createCompletion(JSON.stringify(payload)));
+            break;
+          }
+          case "coaching": {
+            const payload = {
+              text: "Fake coaching reply.",
+              whiteboard_dsl: null,
+              providerMetadata: {},
+            };
+            sendJson(res, 200, createCompletion(JSON.stringify(payload)));
+            break;
+          }
+          case "extraction":
+          default: {
+            const payload = {
+              text: "What is 2 + 2?",
+              problemType: "short-answer",
+              graphDsl: null,
+              providerMetadata: {},
+            };
+            sendJson(res, 200, createCompletion(JSON.stringify(payload)));
+            break;
+          }
+        }
+      };
+
+      if (override?.mode === "delay") {
+        // Keep the request in flight so tests can reload mid-detection (#727).
+        setTimeout(respond, Number(override.delayMs) || 3000);
         return;
       }
-
-      switch (type) {
-        case "detection": {
-          const boxes = state.boxes ?? defaultBoxes(body.messages);
-          const payload = {
-            subject: "math",
-            boxes,
-            providerMetadata: {},
-          };
-          sendJson(res, 200, createCompletion(JSON.stringify(payload)));
-          break;
-        }
-        case "classification": {
-          const payload = {
-            subject: "math",
-            confidence: 0.95,
-            reason: "Fake classification sees math symbols.",
-            providerMetadata: {},
-          };
-          sendJson(res, 200, createCompletion(JSON.stringify(payload)));
-          break;
-        }
-        case "grading": {
-          // Grading must be text-only: assert the source crop never leaks in.
-          state.grading.count += 1;
-          const hadImage = messages.some(
-            (m) =>
-              Array.isArray(m.content) &&
-              m.content.some((part) => part.type === "image_url"),
-          );
-          if (hadImage) state.grading.hadImage = true;
-          const payload = {
-            isCorrect: true,
-            feedback: "Fake feedback: correct.",
-            providerMetadata: {},
-          };
-          sendJson(res, 200, createCompletion(JSON.stringify(payload)));
-          break;
-        }
-        case "solution": {
-          const payload = {
-            steps_markdown: "Fake solution steps.",
-            final_answer: "4",
-            level_classification: "primary",
-            providerMetadata: {},
-          };
-          sendJson(res, 200, createCompletion(JSON.stringify(payload)));
-          break;
-        }
-        case "coaching": {
-          const payload = {
-            text: "Fake coaching reply.",
-            whiteboard_dsl: null,
-            providerMetadata: {},
-          };
-          sendJson(res, 200, createCompletion(JSON.stringify(payload)));
-          break;
-        }
-        case "extraction":
-        default: {
-          const payload = {
-            text: "What is 2 + 2?",
-            problemType: "short-answer",
-            graphDsl: null,
-            providerMetadata: {},
-          };
-          sendJson(res, 200, createCompletion(JSON.stringify(payload)));
-          break;
-        }
-      }
+      respond();
     })
     .catch((err) => sendJson(res, 400, { error: err.message }));
 }

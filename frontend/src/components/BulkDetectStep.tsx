@@ -13,6 +13,8 @@ export interface BulkDetectStepProps {
   ) => void | Promise<void>;
   onCommit: (imageId: string) => void | Promise<void>;
   onDelete: (imageId: string) => void | Promise<void>;
+  /** Polls the batch while any actionable image is detecting (#727). */
+  onRefresh?: (batchId: string) => void | Promise<void>;
 }
 
 const SUBJECTS = [
@@ -42,11 +44,27 @@ export function BulkDetectStep({
   onSaveBoxes,
   onCommit,
   onDelete,
+  onRefresh,
 }: BulkDetectStepProps) {
   const [workingImageId, setWorkingImageId] = useState<string | null>(null);
   const [pendingBoxes, setPendingBoxes] = useState<Record<string, BulkImageBox[]>>({});
   const [pendingSubjects, setPendingSubjects] = useState<Record<string, string>>({});
   const shortcutSavingRef = useRef(false);
+
+  const detectingImage = batch.images.find((image) => image.status === "detecting");
+  const isPolling = Boolean(onRefresh) && batch.status === "active" && Boolean(detectingImage);
+
+  useEffect(() => {
+    if (!isPolling || !onRefresh) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void onRefresh(batch.id);
+    }, 2500);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [isPolling, onRefresh, batch.id]);
 
   const withImageLoader = useCallback(
     async (imageId: string, action: () => void | Promise<void>) => {
