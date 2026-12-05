@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   getActiveBatch: vi.fn<() => Promise<BatchResponse>>(),
   getBatch: vi.fn<() => Promise<BatchResponse>>(),
   createBatch: vi.fn<() => Promise<BatchResponse>>(),
+  abandonBatch: vi.fn<() => Promise<BatchResponse>>(),
   uploadBatchImages: vi.fn<() => Promise<BatchResponse>>(),
   detectImageBoxes: vi.fn<() => Promise<BatchResponse>>(),
   saveImageBoxes: vi.fn<() => Promise<BatchResponse>>(),
@@ -25,6 +26,7 @@ vi.mock("@/api/bulkIngestion", () => ({
   getActiveBatch: mocks.getActiveBatch,
   getBatch: mocks.getBatch,
   createBatch: mocks.createBatch,
+  abandonBatch: mocks.abandonBatch,
   uploadBatchImages: mocks.uploadBatchImages,
   detectImageBoxes: mocks.detectImageBoxes,
   saveImageBoxes: mocks.saveImageBoxes,
@@ -234,6 +236,35 @@ describe("BulkIngestionWizard", () => {
     });
     expect(mocks.createBatch).toHaveBeenCalledTimes(1);
     expect(mocks.createBatch).toHaveBeenCalledWith("original");
+  });
+
+  it("keeps create available when a submission is already in progress", async () => {
+    mocks.getActiveBatch.mockRejectedValue(
+      new ApiError("No active batch found", 404, "NOT_FOUND"),
+    );
+    mocks.createBatch.mockRejectedValue(
+      new ApiError(
+        "A submission is in progress; try again shortly",
+        409,
+        "SUBMISSION_IN_PROGRESS",
+      ),
+    );
+
+    render(<BulkIngestionWizard />);
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-create-batch")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("bulk-wizard-create-batch"));
+
+    // Retryable busy response shows inline so Create stays usable (#726).
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-upload-error")).toHaveTextContent(
+        "A submission is in progress; try again shortly",
+      );
+    });
+    expect(screen.queryByTestId("bulk-wizard-error")).not.toBeInTheDocument();
+    expect(screen.getByTestId("bulk-wizard-create-batch")).toBeInTheDocument();
   });
 
   it("creates a variant batch with the selected mode", async () => {
@@ -2064,5 +2095,131 @@ describe("BulkIngestionWizard", () => {
     await waitFor(() => {
       expect(screen.getByTestId("bulk-wizard-upload-input")).toBeInTheDocument();
     });
+  });
+
+  it("abandons an active batch on the backend when starting a new batch", async () => {
+    // Active batch whose items are all done: deriveStep says "complete"
+    // while MongoDB still says active (#726).
+    mocks.getActiveBatch.mockResolvedValue({
+      batch: makeBatch({
+        status: "active",
+        ingestionMode: "original",
+        images: [committedImage()],
+        items: [submittedItem()],
+      }),
+    });
+    mocks.abandonBatch.mockResolvedValue({
+      batch: makeBatch({ status: "expired" }),
+    });
+
+    render(<BulkIngestionWizard />);
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-complete")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("bulk-wizard-start-new"));
+
+    await waitFor(() => {
+      expect(mocks.abandonBatch).toHaveBeenCalledTimes(1);
+      expect(mocks.abandonBatch).toHaveBeenCalledWith("batch-1");
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-mode-original")).toBeInTheDocument();
+    });
+  });
+
+  it("keeps the retry control and surfaces the error when abandoning fails", async () => {
+    mocks.getActiveBatch.mockResolvedValue({
+      batch: makeBatch({
+        status: "active",
+        ingestionMode: "original",
+        images: [committedImage()],
+        items: [submittedItem()],
+      }),
+    });
+    mocks.abandonBatch
+      .mockRejectedValueOnce(new ApiError("close failed", 500, "INTERNAL_ERROR"))
+      .mockResolvedValueOnce({ batch: makeBatch({ status: "expired" }) });
+
+    render(<BulkIngestionWizard />);
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-complete")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("bulk-wizard-start-new"));
+
+    // The close error appears beside the button; the completion view and its
+    // retry control stay available (a global error would replace the view).
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-close-error")).toHaveTextContent(
+        "close failed",
+      );
+    });
+    expect(screen.getByTestId("bulk-wizard-complete")).toBeInTheDocument();
+    const retry = screen.getByTestId(
+      "bulk-wizard-start-new",
+    ) as HTMLButtonElement;
+    expect(retry.disabled).toBe(false);
+
+    // Retrying succeeds without leaving the page.
+    fireEvent.click(retry);
+    await waitFor(() => {
+      expect(mocks.abandonBatch).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-mode-original")).toBeInTheDocument();
+    });
+    expect(mocks.createBatch).not.toHaveBeenCalled();
+  });
+
+  it("sends a single abandon request while a close is pending", async () => {
+    mocks.getActiveBatch.mockResolvedValue({
+      batch: makeBatch({
+        status: "active",
+        ingestionMode: "original",
+        images: [committedImage()],
+        items: [submittedItem()],
+      }),
+    });
+    mocks.abandonBatch.mockImplementation(
+      () => new Promise(() => {}), // never resolves: the request stays pending
+    );
+
+    render(<BulkIngestionWizard />);
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-complete")).toBeInTheDocument();
+    });
+
+    const startNew = screen.getByTestId(
+      "bulk-wizard-start-new",
+    ) as HTMLButtonElement;
+    fireEvent.click(startNew);
+    fireEvent.click(startNew);
+
+    await waitFor(() => {
+      expect(mocks.abandonBatch).toHaveBeenCalledTimes(1);
+    });
+    expect(startNew.disabled).toBe(true);
+    expect(screen.queryByTestId("bulk-wizard-mode-original")).not.toBeInTheDocument();
+  });
+
+  it("skips abandoning when the batch is already closed", async () => {
+    mocks.getActiveBatch.mockResolvedValue({
+      batch: makeBatch({
+        status: "expired",
+      }),
+    });
+
+    render(<BulkIngestionWizard />);
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-expired")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Start a new batch" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-mode-original")).toBeInTheDocument();
+    });
+    expect(mocks.abandonBatch).not.toHaveBeenCalled();
   });
 });

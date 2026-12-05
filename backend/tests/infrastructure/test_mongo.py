@@ -10,6 +10,7 @@ from app.infrastructure.config.settings import Settings
 from app.infrastructure.ingestion.repository import (
     BATCH_INDEXES,
     INGESTION_BATCHES_COLLECTION,
+    INGESTION_BATCH_OWNERS_COLLECTION,
 )
 from app.infrastructure.problem_variants.repository import (
     PROBLEM_VARIANT_SESSIONS_COLLECTION,
@@ -150,6 +151,7 @@ async def test_ensure_database_setup_creates_solution_collections_and_tag_index(
         COACHING_CONVERSATIONS_COLLECTION,
         FOLDERS_COLLECTION,
         INGESTION_BATCHES_COLLECTION,
+        INGESTION_BATCH_OWNERS_COLLECTION,
         EXAM_GRADING_TASKS_COLLECTION,
         PROBLEM_VARIANT_SESSIONS_COLLECTION,
     ]

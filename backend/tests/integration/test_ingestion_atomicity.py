@@ -261,6 +261,131 @@ async def test_harness_uses_real_mongo_not_fake(
 
 
 @pytest.mark.asyncio
+async def test_single_active_batch_indexes_supersede_and_newest_first_active(
+    real_database: Any, user_id: ObjectId, settings: Settings
+) -> None:
+    """#726 on real Mongo: index creation, superseding writes, newest-first /active."""
+    await ingestion_repository.ensure_batch_indexes(real_database)
+
+    first = await create_batch(real_database, user_id, settings, now=NOW)
+    second = await create_batch(real_database, user_id, settings, now=NOW + timedelta(seconds=1))
+
+    # create_batch superseded the first batch (EXPIRED, not DELETED, so S3
+    # media remains cleanable), and /active resolves the newest one.
+    first_loaded = await get_batch(real_database, first["_id"], user_id)
+    assert first_loaded is not None
+    assert first_loaded["status"] == "expired"
+    assert first_loaded["closedReason"] == "superseded"
+
+    active = await ingestion_repository.get_active_batch_for_user(
+        real_database, user_id, now=NOW + timedelta(seconds=2)
+    )
+    assert active is not None
+    assert active["_id"] == second["_id"]
+
+    # Legacy duplicate: force both back to active; the newest still wins.
+    await real_database[INGESTION_BATCHES_COLLECTION].update_one(
+        {"_id": first["_id"]}, {"$set": {"status": "active"}}
+    )
+    active = await ingestion_repository.get_active_batch_for_user(
+        real_database, user_id, now=NOW + timedelta(seconds=2)
+    )
+    assert active is not None
+    assert active["_id"] == second["_id"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_create_batch_transactions_leave_single_active(
+    real_database: Any, user_id: ObjectId, settings: Settings
+) -> None:
+    """Overlapping creates serialize on the per-user claim write (#726)."""
+    now = datetime.now(UTC)
+
+    async def _create() -> Any:
+        async with real_database.client.start_session() as session:
+
+            async def _txn(txn_session: Any) -> Any:
+                return await create_batch(
+                    real_database, user_id, settings, now=now, session=txn_session
+                )
+
+            return await session.with_transaction(_txn)
+
+    results = await asyncio.gather(_create(), _create(), _create())
+    assert len({str(batch["_id"]) for batch in results}) == 3
+
+    # Exactly three well-formed batch documents: the per-user claim never
+    # leaks into the batch collection (#726 review).
+    all_batches = (
+        await real_database[INGESTION_BATCHES_COLLECTION]
+        .find({"userId": user_id})
+        .to_list(length=None)
+    )
+    assert len(all_batches) == 3
+    assert all(
+        batch.get("status") in {"active", "expired"} and batch.get("expiresAt")
+        for batch in all_batches
+    )
+    actives = (
+        await real_database[INGESTION_BATCHES_COLLECTION]
+        .find({"userId": user_id, "status": "active"})
+        .to_list(length=None)
+    )
+    assert len(actives) == 1
+    superseded = (
+        await real_database[INGESTION_BATCHES_COLLECTION]
+        .find({"userId": user_id, "status": "expired", "closedReason": "superseded"})
+        .to_list(length=None)
+    )
+    assert len(superseded) == 2
+
+    claim = await real_database["ingestion_batch_owners"].find_one(
+        {"_id": str(user_id)}
+    )
+    assert claim is not None
+    assert claim["activeBatchId"] is not None
+
+
+@pytest.mark.asyncio
+async def test_failed_create_batch_transaction_rolls_back_supersede(
+    real_database: Any,
+    user_id: ObjectId,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replacement whose insert fails must not expire the previous batch."""
+    first = await create_batch(real_database, user_id, settings, now=NOW)
+
+    def failing_build(**kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("simulated replacement failure")
+
+    monkeypatch.setattr(ingestion_repository, "build_batch_document", failing_build)
+
+    async def _create() -> Any:
+        async with real_database.client.start_session() as session:
+
+            async def _txn(txn_session: Any) -> Any:
+                return await create_batch(
+                    real_database,
+                    user_id,
+                    settings,
+                    now=NOW + timedelta(seconds=1),
+                    session=txn_session,
+                )
+
+            return await session.with_transaction(_txn)
+
+    with pytest.raises(RuntimeError):
+        await _create()
+    monkeypatch.undo()
+
+    loaded = await get_batch(real_database, first["_id"], user_id)
+    assert loaded is not None
+    # The supersede rolled back with the failed insert.
+    assert loaded["status"] == "active"
+
+
+@pytest.mark.asyncio
 async def test_concurrent_distinct_item_draft_updates_both_survive(
     real_database: Any,
     user_id: ObjectId,

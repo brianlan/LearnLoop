@@ -17,10 +17,14 @@ from app.infrastructure.ingestion.documents import (
     build_source_image,
 )
 from app.infrastructure.ingestion.repository import (
+    abandon_batch,
     claim_item,
     get_batch,
     reset_item_for_retry,
 )
+from app.infrastructure.ingestion.cleanup import run_batch_cleanup
+from app.infrastructure.storage.s3 import StorageObjectNotFoundError
+from app.infrastructure.vlm.base_client import BaseVLMError
 from app.infrastructure.vlm.client import ExtractionResult
 from app.infrastructure.worker.extraction_worker import (
     _is_item_claimable,
@@ -630,6 +634,114 @@ async def test_process_item_failure_isolated(
     assert stored_item["status"] == ItemState.FAILED.value
     assert stored_item["extraction"]["success"] is False
     assert stored_item["extraction"]["failureCode"] == "extraction-failed"
+
+
+@pytest.mark.asyncio
+async def test_late_extraction_after_close_and_cleanup_drops_crop(
+    database: FakeDatabase,
+    storage: FakeStorage,
+    settings: Settings,
+) -> None:
+    """Close + cleanup during an in-flight extraction (#726 review).
+
+    The late result matches the item lease, but the fenced write must refuse
+    it, and the just-created crop must be removed instead of orphaned on a
+    batch whose cleanup snapshot already ran.
+    """
+    batch_id, user_id, _image_id, item_id = _seed_batch_with_committed_item(
+        database,
+        storage,
+        subject="math",
+        box={"x": 0, "y": 0, "width": 1, "height": 1},
+        item_status=ItemState.EXTRACTING.value,
+        lease_until=datetime.now(UTC) + timedelta(seconds=30),
+    )
+    batch = await get_batch(database, batch_id, user_id)
+    item = batch["items"][0]
+
+    math_client = FakeIngestionVLMClient(model="math-model")
+    english_client = FakeIngestionVLMClient(model="english-model")
+
+    async def closing_extract(**_kwargs: Any) -> ExtractionResult:
+        # Close + cleanup run while the extraction request is in flight.
+        await abandon_batch(database, batch_id, user_id, now=datetime.now(UTC))
+        assert await run_batch_cleanup(database, storage, now=datetime.now(UTC)) == 1
+        return make_extraction_result(text="late result", model="math-model")
+
+    math_client.extract = closing_extract  # type: ignore[method-assign]
+
+    await process_item(
+        item,
+        batch,
+        database,
+        storage,
+        math_client,
+        english_client,
+        settings,
+    )
+
+    refreshed = await get_batch(database, batch_id, user_id)
+    stored_item = refreshed["items"][0]
+    assert not stored_item.get("crop")
+    assert stored_item["status"] != ItemState.READY.value
+
+    # The crop was uploaded before the extraction request and removed on the
+    # confirmed closed-batch rejection.
+    assert storage.put_calls, "crop reached object storage"
+    _bucket, crop_key = storage.put_calls[-1][0], storage.put_calls[-1][1]
+    with pytest.raises(StorageObjectNotFoundError):
+        storage.get_object(_bucket, crop_key)
+
+
+@pytest.mark.asyncio
+async def test_provider_failure_after_close_uploads_no_crop(
+    database: FakeDatabase,
+    storage: FakeStorage,
+    settings: Settings,
+) -> None:
+    """A failed extraction after a raced close must not leave the crop (#726).
+
+    The upload is deferred until extraction succeeds, so a provider failure
+    during a closed batch uploads nothing — nothing to orphan.
+    """
+    batch_id, user_id, _image_id, item_id = _seed_batch_with_committed_item(
+        database,
+        storage,
+        subject="math",
+        box={"x": 0, "y": 0, "width": 1, "height": 1},
+        item_status=ItemState.EXTRACTING.value,
+        lease_until=datetime.now(UTC) + timedelta(seconds=30),
+    )
+    batch = await get_batch(database, batch_id, user_id)
+    item = batch["items"][0]
+
+    math_client = FakeIngestionVLMClient(model="math-model")
+    english_client = FakeIngestionVLMClient(model="english-model")
+
+    async def failing_extract_during_close(**_kwargs: Any) -> ExtractionResult:
+        # Close + cleanup run while the provider request is in flight, then
+        # the provider fails.
+        await abandon_batch(database, batch_id, user_id, now=datetime.now(UTC))
+        assert await run_batch_cleanup(database, storage, now=datetime.now(UTC)) == 1
+        raise BaseVLMError("provider down", code="vlm-error", retryable=False)
+
+    math_client.extract = failing_extract_during_close  # type: ignore[method-assign]
+
+    await process_item(
+        item,
+        batch,
+        database,
+        storage,
+        math_client,
+        english_client,
+        settings,
+    )
+
+    # Deferred upload: the failed attempt never put the crop into storage.
+    assert storage.put_calls == []
+    refreshed = await get_batch(database, batch_id, user_id)
+    stored_item = refreshed["items"][0]
+    assert not stored_item.get("crop")
 
 
 @pytest.mark.asyncio

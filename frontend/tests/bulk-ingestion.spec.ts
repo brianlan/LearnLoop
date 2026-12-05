@@ -1,4 +1,5 @@
 import { expect, test, type APIRequestContext } from "@playwright/test";
+import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import {
@@ -483,6 +484,98 @@ test.describe("Bulk ingestion E2E", () => {
 
     await page.reload();
     await submitBatchAndVerifyCount(page, 1);
+  });
+
+  test("start-new abandons a stuck batch and reload resumes the new batch", async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(60000);
+
+    const session = await createSession(request);
+    await addAuthenticatedSession(page, session);
+    const headers = { Cookie: session.cookieHeader };
+
+    // Set up the stuck batch through the real batch endpoints: committing an
+    // image with zero boxes leaves the wizard at "All items submitted" while
+    // the backend batch stays active (#726).
+    await resetFakeVlm(request);
+    const created = await request.post(`${API_BASE}/ingestion-batches`, {
+      headers,
+      data: { ingestionMode: "original" },
+    });
+    await expect(created, "create stuck batch").toBeOK();
+    const stuckBatchId = ((await created.json()) as { batch: { id: string } }).batch.id;
+
+    const png = fs.readFileSync(fixture("problem-a.png"));
+    const upload = await request.post(
+      `${API_BASE}/ingestion-batches/${stuckBatchId}/images`,
+      {
+        headers,
+        multipart: {
+          images: { name: "problem-a.png", mimeType: "image/png", buffer: png },
+        },
+      },
+    );
+    await expect(upload, "upload image").toBeOK();
+    const imageId = (
+      (await upload.json()) as { batch: { images: Array<{ imageId: string }> } }
+    ).batch.images[0].imageId;
+
+    const detect = await request.post(
+      `${API_BASE}/ingestion-batches/${stuckBatchId}/images/${imageId}/detect`,
+      { headers },
+    );
+    await expect(detect, "detect boxes").toBeOK();
+
+    const saveBoxes = await request.patch(
+      `${API_BASE}/ingestion-batches/${stuckBatchId}/images/${imageId}`,
+      { headers, data: { boxes: [], subject: "math" } },
+    );
+    await expect(saveBoxes, "save zero boxes").toBeOK();
+    const commit = await request.post(
+      `${API_BASE}/ingestion-batches/${stuckBatchId}/images/${imageId}/commit`,
+      { headers },
+    );
+    await expect(commit, "commit zero boxes").toBeOK();
+
+    await page.goto("/ingest");
+    await expect(page.getByTestId("bulk-wizard-complete")).toBeVisible();
+
+    // Start a new batch closes the stuck batch on the backend. Assert /active
+    // no longer returns it BEFORE creating the replacement, so create-time
+    // superseding cannot mask missing abandon wiring.
+    await page.getByTestId("bulk-wizard-start-new").click();
+    await expect(page.getByTestId("bulk-wizard-create-batch")).toBeVisible();
+    const activeAfterClose = await request.get(`${API_BASE}/ingestion-batches/active`, {
+      headers,
+    });
+    expect(activeAfterClose.status(), "old batch no longer active").toBe(404);
+
+    await page.getByTestId("bulk-wizard-create-batch").click();
+    await waitForStep(page, "upload");
+    await page
+      .getByTestId("bulk-wizard-upload-input")
+      .setInputFiles([fixture("problem-a.png")]);
+    await waitForStep(page, "detect");
+
+    // Reload and /ingest re-entry resume the new batch, never the abandoned one.
+    await page.reload();
+    await waitForStep(page, "detect");
+    await page.goto("/practice");
+    await page.goto("/ingest");
+    await waitForStep(page, "detect");
+
+    const activeBatchId = await getActiveBatchId(request, session);
+    expect(activeBatchId).not.toBe(stuckBatchId);
+
+    const oldBatch = await request.get(
+      `${API_BASE}/ingestion-batches/${stuckBatchId}`,
+      { headers },
+    );
+    await expect(oldBatch, "fetch abandoned batch").toBeOK();
+    const oldPayload = await oldBatch.json();
+    expect(oldPayload.batch.status).toBe("expired");
   });
 });
 

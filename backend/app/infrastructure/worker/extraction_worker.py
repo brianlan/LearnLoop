@@ -18,7 +18,7 @@ from app.infrastructure.ingestion.repository import (
     save_item_extraction_failure,
     save_item_extraction_success,
 )
-from app.infrastructure.storage.s3 import S3StorageAdapter
+from app.infrastructure.storage.s3 import S3StorageAdapter, StorageObjectNotFoundError
 from app.infrastructure.vlm.base_client import BaseVLMError
 from app.infrastructure.vlm.client import VLMClient
 
@@ -233,16 +233,6 @@ async def process_item(
     crop_object_key = storage.build_object_key(
         str(user_id), crop_extension, category="ingestion/crops"
     )
-    storage.put_object(settings.s3_bucket, crop_object_key, crop_bytes, crop_content_type)
-    crop_meta = build_crop_image(
-        bucket=settings.s3_bucket,
-        object_key=crop_object_key,
-        content_type=crop_content_type,
-        size_bytes=len(crop_bytes),
-        width=crop_width,
-        height=crop_height,
-        uploaded_at=current,
-    )
 
     try:
         client = await _select_client(subject, math_client, english_client)
@@ -302,6 +292,19 @@ async def process_item(
     canonical_graph_dsl, graph_dsl_reasons = sanitize_graph_dsl_for_storage(
         result.graph_dsl
     )
+    # Upload only once extraction succeeded: the provider used the in-memory
+    # bytes, so a close during the request can no longer orphan the crop of
+    # a failed attempt (#726 review).
+    storage.put_object(settings.s3_bucket, crop_object_key, crop_bytes, crop_content_type)
+    crop_meta = build_crop_image(
+        bucket=settings.s3_bucket,
+        object_key=crop_object_key,
+        content_type=crop_content_type,
+        size_bytes=len(crop_bytes),
+        width=crop_width,
+        height=crop_height,
+        uploaded_at=finished_at,
+    )
     saved = await save_item_extraction_success(
         database,
         batch_id,
@@ -332,10 +335,14 @@ async def process_item(
         now=finished_at,
     )
     if not saved:
-        logger.info(
-            "Discarding extraction result for %s: lease no longer owned",
-            item_id,
-        )
+        # Confirmed rejected write (batch closed or lease lost): the crop
+        # belongs to no item — remove it (#726). An ambiguous database
+        # failure keeps the crop: only a definite rejection may delete it.
+        try:
+            storage.delete_object(settings.s3_bucket, crop_object_key)
+        except StorageObjectNotFoundError:
+            pass
+        logger.info("Discarding extraction result for %s: write rejected", item_id)
 
 
 async def claim_next_item(

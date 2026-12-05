@@ -99,6 +99,7 @@ async def ensure_database_setup(database: AsyncDatabase[Document]) -> None:
 
     from app.infrastructure.ingestion.repository import (
         INGESTION_BATCHES_COLLECTION,
+        INGESTION_BATCH_OWNERS_COLLECTION,
         ensure_batch_indexes,
     )
 
@@ -108,6 +109,7 @@ async def ensure_database_setup(database: AsyncDatabase[Document]) -> None:
         COACHING_CONVERSATIONS_COLLECTION,
         FOLDERS_COLLECTION,
         INGESTION_BATCHES_COLLECTION,
+        INGESTION_BATCH_OWNERS_COLLECTION,
         EXAM_GRADING_TASKS_COLLECTION,
     ):
         if collection_name not in existing_collections and hasattr(database, "create_collection"):

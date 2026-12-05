@@ -31,8 +31,9 @@ async def cleanup_batch_media(database: Any, storage: Any, batch: Document) -> N
     Permanent audit images referenced by a Problem are protected: a copy is
     only deleted when no problem (including a soft-deleted one) references
     it, so abandoned pending copies from failed admissions are removed while
-    admitted provenance survives. Missing objects are ignored so the cleanup
-    remains idempotent.
+    admitted provenance survives. Item crops referenced as a Problem's
+    ``sourceImage`` survive the same way. Missing objects are ignored so the
+    cleanup remains idempotent.
     """
     for image in batch.get("images", []):
         source_image = image.get("sourceImage") or {}
@@ -40,7 +41,18 @@ async def cleanup_batch_media(database: Any, storage: Any, batch: Document) -> N
 
     for item in batch.get("items", []):
         crop = item.get("crop") or {}
-        _delete_media(storage, crop.get("bucket"), crop.get("objectKey"))
+        # A crop can be the source image of a saved Problem (including a
+        # soft-deleted one that can be restored): delete it only when no
+        # problem references it (#726 review).
+        crop_owned = (
+            bool(crop.get("objectKey"))
+            and await database["problems"].count_documents(
+                {"sourceImage.objectKey": crop["objectKey"]}
+            )
+            > 0
+        )
+        if not crop_owned:
+            _delete_media(storage, crop.get("bucket"), crop.get("objectKey"))
         if not crop.get("bucket") or not (item.get("variation") or {}).get("original"):
             continue
         audit_key = build_audit_image_key(

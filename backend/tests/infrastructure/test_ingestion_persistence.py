@@ -24,7 +24,13 @@ from app.infrastructure.ingestion import (
 )
 from app.infrastructure.ingestion.repository import (
     INGESTION_BATCHES_COLLECTION,
+    INGESTION_BATCH_OWNERS_COLLECTION,
+    BatchBusyError,
+    BatchClosedError,
+    abandon_batch,
     commit_image_boxes,
+    complete_variant_batch_if_all_submitted,
+    supersede_active_batches_for_user,
     delete_batch_image,
     mark_item_deleted,
     reserve_items_for_original_submit,
@@ -125,6 +131,50 @@ async def test_get_active_batch_for_user_ignores_expired(
 
     active = await get_active_batch_for_user(database, user_id, now=now + timedelta(seconds=2))
     assert active is None
+
+
+@pytest.mark.asyncio
+async def test_get_active_batch_for_user_returns_newest_when_multiple_active(
+    database: FakeDatabase,
+    user_id: ObjectId,
+    settings: Settings,
+) -> None:
+    # Legacy duplicates (#726): force the older batch back to active so the
+    # sort (updatedAt desc, createdAt desc) decides which one is returned.
+    first = await create_batch(database, user_id, settings, now=NOW)
+    second = await create_batch(database, user_id, settings, now=NOW + timedelta(seconds=5))
+    await database["ingestion_batches"].update_one(
+        {"_id": first["_id"]},
+        {"$set": {"status": BatchState.ACTIVE.value}},
+    )
+
+    active = await get_active_batch_for_user(database, user_id, now=NOW + timedelta(seconds=10))
+
+    assert active is not None
+    assert active["_id"] == second["_id"]
+
+
+@pytest.mark.asyncio
+async def test_create_batch_supersedes_prior_active_batches(
+    database: FakeDatabase,
+    user_id: ObjectId,
+    settings: Settings,
+) -> None:
+    superseded_at = NOW + timedelta(seconds=5)
+    first = await create_batch(database, user_id, settings, now=NOW)
+    second = await create_batch(database, user_id, settings, now=superseded_at)
+
+    loaded = await get_batch(database, first["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.EXPIRED.value
+    assert loaded["closedReason"] == "superseded"
+    assert loaded["updatedAt"] == superseded_at
+
+    # EXPIRED (not DELETED) so find_cleanup_candidates still cleans S3 media.
+    candidates = await find_cleanup_candidates(database, now=superseded_at)
+    candidate_ids = {candidate["_id"] for candidate in candidates}
+    assert first["_id"] in candidate_ids
+    assert second["_id"] not in candidate_ids
 
 
 @pytest.mark.asyncio
@@ -286,6 +336,65 @@ async def test_cleanup_deletes_source_and_crop_media(
     loaded = await get_batch(database, batch["_id"], user_id)
     assert loaded is not None
     assert loaded["status"] == BatchState.DELETED.value
+
+
+@pytest.mark.asyncio
+async def test_cleanup_preserves_crop_referenced_by_saved_problem(
+    database: FakeDatabase,
+    storage: FakeStorage,
+    user_id: ObjectId,
+    settings: Settings,
+) -> None:
+    """A crop stored as a saved Problem's sourceImage survives cleanup (#726)."""
+    batch = await create_batch(database, user_id, settings)
+    source_image = build_source_image(
+        bucket="media",
+        object_key="users/u/source.png",
+        content_type="image/png",
+        size_bytes=10,
+        sha256="sha",
+        uploaded_at=datetime.now(UTC),
+    )
+    image = await add_source_image(database, batch["_id"], user_id, source_image, order=0)
+    items = await add_items_for_image(
+        database, batch["_id"], user_id, image["imageId"], item_count=2, starting_order=0
+    )
+
+    owned_crop_key = "users/u/crop-owned.png"
+    spare_crop_key = "users/u/crop-spare.png"
+    items[0]["crop"] = {"bucket": "media", "objectKey": owned_crop_key}
+    items[1]["crop"] = {"bucket": "media", "objectKey": spare_crop_key}
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"items": items}},
+    )
+    storage.seed("media", source_image["objectKey"], b"source")
+    storage.seed("media", owned_crop_key, b"owned")
+    storage.seed("media", spare_crop_key, b"spare")
+
+    # An original submit stored the crop as the Problem's source image; a
+    # soft-deleted problem can be restored, so it protects the crop too.
+    await database["problems"].insert_one(
+        {
+            "userId": user_id,
+            "sourceImage": {"bucket": "media", "objectKey": owned_crop_key},
+            "isDeleted": True,
+        }
+    )
+
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"status": BatchState.EXPIRED.value}},
+    )
+    cleaned = await run_batch_cleanup(database, storage)
+    assert cleaned == 1
+
+    # The problem-owned crop survives; temporary media is removed.
+    assert storage.get_object("media", owned_crop_key) == b"owned"
+    with pytest.raises(StorageObjectNotFoundError):
+        storage.get_object("media", spare_crop_key)
+    with pytest.raises(StorageObjectNotFoundError):
+        storage.get_object("media", source_image["objectKey"])
 
 
 @pytest.mark.asyncio
@@ -853,6 +962,248 @@ async def test_mark_item_deleted_saves_previous_status_and_is_idempotent(
     loaded = await get_batch(database, batch["_id"], user_id)
     item = next(i for i in loaded["items"] if i["itemId"] == item_id)
     assert item["deletedAt"] == NOW  # unchanged
+
+
+async def _batch_with_two_items(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    batch, image = await _batch_with_image(database, user_id, settings)
+    items = await add_items_for_image(
+        database, batch["_id"], user_id, image["imageId"], item_count=2, starting_order=0, now=NOW
+    )
+    return batch, image, items
+
+
+@pytest.mark.asyncio
+async def test_mark_item_deleted_completes_batch_when_last_unsubmitted_deleted(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch, image, items = await _batch_with_two_items(database, user_id, settings)
+    marked = [
+        {**item, "status": ItemState.SUBMITTED.value} if i == 0 else item
+        for i, item in enumerate(items)
+    ]
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"items": marked}},
+    )
+
+    assert await mark_item_deleted(database, batch["_id"], user_id, items[1]["itemId"], now=NOW) is True
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.COMPLETED.value
+
+
+@pytest.mark.asyncio
+async def test_mark_item_deleted_keeps_batch_active_when_no_submitted_items(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    # 0 submitted items: staying active preserves undo_item_deletion (#726).
+    batch, image, items = await _batch_with_two_items(database, user_id, settings)
+
+    assert await mark_item_deleted(database, batch["_id"], user_id, items[0]["itemId"], now=NOW) is True
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.ACTIVE.value
+
+
+@pytest.mark.asyncio
+async def test_mark_item_deleted_keeps_batch_active_while_images_pending(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch, image, items = await _batch_with_two_items(database, user_id, settings)
+    marked = [
+        {**item, "status": ItemState.SUBMITTED.value} if i == 0 else item
+        for i, item in enumerate(items)
+    ]
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"items": marked}},
+    )
+    # A second, not-yet-committed image means work remains (#726).
+    await add_source_image(database, batch["_id"], user_id, _source_image(), order=1, now=NOW)
+
+    assert await mark_item_deleted(database, batch["_id"], user_id, items[1]["itemId"], now=NOW) is True
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.ACTIVE.value
+
+
+@pytest.mark.asyncio
+async def test_add_source_image_rejects_closed_batch(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch = await create_batch(database, user_id, settings, now=NOW)
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"status": BatchState.EXPIRED.value}},
+    )
+
+    with pytest.raises(BatchClosedError):
+        await add_source_image(
+            database, batch["_id"], user_id, _source_image(), order=0, now=NOW
+        )
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["images"] == []
+
+
+@pytest.mark.asyncio
+async def test_undo_item_deletion_rejects_completed_batch(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch, image, items = await _batch_with_two_items(database, user_id, settings)
+    marked = [
+        {**item, "status": ItemState.SUBMITTED.value} if i == 0 else item
+        for i, item in enumerate(items)
+    ]
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"items": marked}},
+    )
+    assert await mark_item_deleted(database, batch["_id"], user_id, items[1]["itemId"], now=NOW) is True
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.COMPLETED.value
+
+    # An undo racing past the route guard must not restore work into a
+    # completed batch (#726): the write requires active status.
+    assert await undo_item_deletion(
+        database, batch["_id"], user_id, items[1]["itemId"], now=NOW
+    ) is False
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.COMPLETED.value
+
+
+def _with_live_reservation(
+    items: list[dict[str, Any]], *, expires_at: Any
+) -> list[dict[str, Any]]:
+    return [
+        {
+            **item,
+            "variation": {
+                **(item.get("variation") or {}),
+                "submitReservation": {"token": "tok-1", "expiresAt": expires_at},
+            },
+        }
+        for item in items
+    ]
+
+
+@pytest.mark.asyncio
+async def test_create_batch_writes_claim_to_owners_collection(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    await create_batch(database, user_id, settings, now=NOW)
+
+    claim = await database["ingestion_batch_owners"].find_one({"_id": str(user_id)})
+    assert claim is not None
+    assert claim["activeBatchId"] is not None
+
+    # The claim must never leak into the batch collection as a malformed
+    # batch document (#726 review): every stored document is a real batch.
+    stored = await database["ingestion_batches"].find({}).to_list(length=None)
+    assert len(stored) == 1
+    assert stored[0]["userId"] == user_id
+    assert stored[0]["status"] == BatchState.ACTIVE.value
+    assert stored[0]["expiresAt"] is not None
+
+
+@pytest.mark.asyncio
+async def test_abandon_batch_is_busy_while_submit_reservation_live(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch, _image, items = await _batch_with_two_items(database, user_id, settings)
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"items": _with_live_reservation(items, expires_at=NOW + timedelta(seconds=30))}},
+    )
+
+    with pytest.raises(BatchBusyError):
+        await abandon_batch(database, batch["_id"], user_id, now=NOW)
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.ACTIVE.value
+
+    # Once the reservation expires (crashed submit), closing succeeds.
+    await abandon_batch(database, batch["_id"], user_id, now=NOW + timedelta(seconds=60))
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.EXPIRED.value
+    assert loaded["closedReason"] == "abandoned"
+
+
+@pytest.mark.asyncio
+async def test_supersede_is_busy_while_submit_reservation_live(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch, _image, items = await _batch_with_two_items(database, user_id, settings)
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"items": _with_live_reservation(items, expires_at=NOW + timedelta(seconds=30))}},
+    )
+
+    with pytest.raises(BatchBusyError):
+        await supersede_active_batches_for_user(
+            database, user_id, closed_reason="superseded", now=NOW
+        )
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.ACTIVE.value
+
+
+@pytest.mark.asyncio
+async def test_variant_completion_respects_terminal_batch(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch, image, items = await _batch_with_two_items(database, user_id, settings)
+    marked = [
+        {**item, "status": ItemState.SUBMITTED.value}
+        for item in items
+    ]
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"items": marked, "status": BatchState.EXPIRED.value, "closedReason": "abandoned"}},
+    )
+
+    # A raced close after the last item committed must not spin the retry
+    # loop or overwrite the terminal status (#726).
+    assert (
+        await complete_variant_batch_if_all_submitted(
+            database, batch["_id"], user_id, now=NOW
+        )
+        is True
+    )
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.EXPIRED.value
+
+
+@pytest.mark.asyncio
+async def test_original_submit_completion_respects_terminal_batch(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch, image, items = await _batch_with_two_items(database, user_id, settings)
+    marked = [
+        {**item, "status": ItemState.SUBMITTED.value}
+        for item in items
+    ]
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"items": marked, "status": BatchState.EXPIRED.value, "closedReason": "abandoned"}},
+    )
+
+    result = await submit_items_and_complete_batch(
+        database,
+        batch["_id"],
+        user_id,
+        item_results=[],
+        reservation_token="tok-gone",
+        now=NOW,
+    )
+    assert result is not None
+    assert result["status"] == BatchState.EXPIRED.value
 
 
 @pytest.mark.asyncio

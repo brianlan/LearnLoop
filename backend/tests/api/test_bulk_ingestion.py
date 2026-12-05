@@ -68,6 +68,11 @@ class FakeStorage:
     def seed(self, bucket: str, object_key: str, payload: bytes) -> None:
         self.objects[(bucket, object_key)] = payload
 
+    def delete_object(self, bucket: str, object_key: str) -> None:
+        if (bucket, object_key) not in self.objects:
+            raise StorageObjectNotFoundError(object_key)
+        del self.objects[(bucket, object_key)]
+
 
 class FakeHelperVLMClient:
     def __init__(self, model: str = "fake-helper-vlm") -> None:
@@ -375,6 +380,289 @@ async def test_get_active_batch_returns_404_when_no_batch_exists(
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_abandon_batch_closes_active_batch_and_is_idempotent(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    create_response = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+
+    response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/abandon"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["batch"]["status"] == "expired"
+    database: FakeDatabase = bulk_app.state.fake_database
+    stored = await database["ingestion_batches"].find_one({"_id": ObjectId(batch_id)})
+    assert stored is not None
+    assert stored["status"] == "expired"
+    assert stored["closedReason"] == "abandoned"
+
+    # No active batch remains, and re-abandoning is idempotent.
+    active = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+    assert active.status_code == 404
+    repeat = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/abandon"
+    )
+    assert repeat.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_abandon_batch_enforces_ownership(
+    bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    await register_and_login(bulk_client, bulk_app, username="owner")
+    create_response = await bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+
+    await register_and_login(bulk_client, bulk_app, username="other")
+    response = await bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/abandon"
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "NOT_FOUND"
+
+
+class CloseDuringUploadStorage(FakeStorage):
+    """Simulates a concurrent tab closing the batch after the route guard (#726).
+
+    The first put_object marks the batch closed directly in the fake database,
+    so the fenced append (not the route guard) must reject the media.
+    """
+
+    def __init__(self, database: FakeDatabase, batch_id: str) -> None:
+        super().__init__()
+        self._database = database
+        self._batch_id = batch_id
+        self._closed = False
+
+    def put_object(
+        self, bucket: str, object_key: str, payload: bytes, content_type: str | None
+    ) -> None:
+        super().put_object(bucket, object_key, payload, content_type)
+        if not self._closed:
+            self._closed = True
+            for document in self._database["ingestion_batches"]._documents:
+                if str(document["_id"]) == self._batch_id:
+                    document["status"] = "expired"
+                    document["closedReason"] = "abandoned"
+
+    def delete_object(self, bucket: str, object_key: str) -> None:
+        self.objects.pop((bucket, object_key), None)
+        self.get_calls.append((bucket, object_key))
+
+
+@pytest.mark.asyncio
+async def test_upload_to_batch_closed_mid_request_rejects_and_removes_media(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    create_response = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+
+    racing_storage = CloseDuringUploadStorage(bulk_app.state.fake_database, batch_id)
+    bulk_app.state.fake_storage = racing_storage
+    bulk_app.dependency_overrides[get_s3_storage] = lambda: racing_storage
+
+    response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images",
+        files={"images": ("test.png", make_png_bytes(), "image/png")},
+    )
+
+    # The route guard passed, then the close landed before the append: the
+    # fenced append refused the media and the object was removed (#726).
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "INVALID_BATCH_STATE"
+
+    database: FakeDatabase = bulk_app.state.fake_database
+    stored = await database["ingestion_batches"].find_one({"_id": ObjectId(batch_id)})
+    assert stored is not None
+    assert stored["status"] == "expired"
+    assert stored["images"] == []
+
+    assert racing_storage.put_calls, "upload reached object storage"
+    bucket, object_key = racing_storage.put_calls[-1][0], racing_storage.put_calls[-1][1]
+    with pytest.raises(StorageObjectNotFoundError):
+        racing_storage.get_object(bucket, object_key)
+
+
+@pytest.mark.asyncio
+async def test_abandon_malformed_id_returns_404(
+    authenticated_bulk_client: AsyncClient,
+) -> None:
+    response = await authenticated_bulk_client.post(
+        "/api/v1/ingestion-batches/not-an-objectid/abandon"
+    )
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "NOT_FOUND"
+
+
+def _seed_live_submit_reservation(
+    database: FakeDatabase, batch_id: str, *, live: bool
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    expires_at = (
+        datetime.now(UTC) + timedelta(seconds=30)
+        if live
+        else datetime.now(UTC) - timedelta(seconds=1)
+    )
+    documents = database["ingestion_batches"]._documents
+    for document in documents:
+        if str(document["_id"]) == batch_id:
+            document["items"] = [
+                {
+                    "itemId": "item-1",
+                    "status": "ready",
+                    "variation": {
+                        "submitReservation": {"token": "tok-1", "expiresAt": expires_at}
+                    },
+                }
+            ]
+
+
+@pytest.mark.asyncio
+async def test_abandon_is_retryable_busy_while_submission_in_progress(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    create_response = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+    database: FakeDatabase = bulk_app.state.fake_database
+    _seed_live_submit_reservation(database, batch_id, live=True)
+
+    busy = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/abandon"
+    )
+    assert busy.status_code == 409
+    assert busy.json()["error"]["code"] == "SUBMISSION_IN_PROGRESS"
+
+    stored = await database["ingestion_batches"].find_one({"_id": ObjectId(batch_id)})
+    assert stored is not None
+    assert stored["status"] == "active"
+
+    # Once the reservation expires (crashed submit), closing succeeds.
+    for document in database["ingestion_batches"]._documents:
+        if str(document["_id"]) == batch_id:
+            document["items"] = []
+    done = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/abandon"
+    )
+    assert done.status_code == 200
+    assert done.json()["batch"]["status"] == "expired"
+
+
+@pytest.mark.asyncio
+async def test_create_is_retryable_busy_while_submission_in_progress(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    create_response = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+    database: FakeDatabase = bulk_app.state.fake_database
+    _seed_live_submit_reservation(database, batch_id, live=True)
+
+    busy = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    assert busy.status_code == 409
+    assert busy.json()["error"]["code"] == "SUBMISSION_IN_PROGRESS"
+
+    # No replacement was created while the old batch stayed active.
+    stored = await database["ingestion_batches"].find_one({"_id": ObjectId(batch_id)})
+    assert stored is not None
+    assert stored["status"] == "active"
+    batches = await database["ingestion_batches"].find({}).to_list(length=None)
+    assert len(batches) == 1
+
+    # Ordinary creation (no live reservation) still supersedes.
+    _seed_live_submit_reservation(database, batch_id, live=False)
+    replacement = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    assert replacement.status_code == 201
+    assert replacement.json()["batch"]["id"] != batch_id
+    stored = await database["ingestion_batches"].find_one({"_id": ObjectId(batch_id)})
+    assert stored is not None
+    assert stored["status"] == "expired"
+    assert stored["closedReason"] == "superseded"
+
+
+@pytest.mark.asyncio
+async def test_abandon_batch_requires_authentication(
+    bulk_client: AsyncClient,
+) -> None:
+    response = await bulk_client.post(
+        f"/api/v1/ingestion-batches/{ObjectId()}/abandon"
+    )
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "UNAUTHENTICATED"
+
+
+@pytest.mark.asyncio
+async def test_create_batch_supersedes_previous_active_batch(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    first = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    first_id = first.json()["batch"]["id"]
+
+    second = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    second_id = second.json()["batch"]["id"]
+
+    active = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+    assert active.status_code == 200
+    assert active.json()["batch"]["id"] == second_id
+
+    database: FakeDatabase = bulk_app.state.fake_database
+    stored = await database["ingestion_batches"].find_one({"_id": ObjectId(first_id)})
+    assert stored is not None
+    assert stored["status"] == "expired"
+    assert stored["closedReason"] == "superseded"
+
+
+@pytest.mark.asyncio
+async def test_zero_box_commit_then_abandon_then_create_returns_new_batch(
+    authenticated_bulk_client: AsyncClient,
+    helper_vlm: FakeHelperVLMClient,
+) -> None:
+    # The stuck-batch scenario (#726): committing an image with 0 boxes leaves
+    # the wizard at "complete" while the backend batch stays active.
+    batch_id, image_id = await create_batch_with_image(authenticated_bulk_client)
+    helper_vlm.responses.append(
+        make_detection_result(subject="math", boxes=[ProblemBox(x=0, y=0, width=1, height=1)])
+    )
+    detect = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images/{image_id}/detect"
+    )
+    assert detect.status_code == 200
+
+    # Edit down to zero boxes and commit.
+    save = await authenticated_bulk_client.patch(
+        f"/api/v1/ingestion-batches/{batch_id}/images/{image_id}",
+        json={"boxes": [], "subject": "math"},
+    )
+    assert save.status_code == 200
+    commit = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images/{image_id}/commit"
+    )
+    assert commit.status_code == 200
+    assert commit.json()["batch"]["items"] == []
+
+    abandon = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/abandon"
+    )
+    assert abandon.status_code == 200
+
+    created = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    new_id = created.json()["batch"]["id"]
+
+    active = await authenticated_bulk_client.get("/api/v1/ingestion-batches/active")
+    assert active.status_code == 200
+    assert active.json()["batch"]["id"] == new_id
 
 
 @pytest.mark.asyncio
@@ -4626,3 +4914,111 @@ async def test_variant_submit_skips_items_without_current_pass(
     detail = await authenticated_bulk_client.get(f"/api/v1/ingestion-batches/{batch_id}")
     item = _variation_of(detail.json(), item_id)
     assert item["status"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_variant_submit_cleanup_between_admissions_maps_missing_crop(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+    helper_vlm: FakeHelperVLMClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Close + cleanup between two admissions keeps committed results (#726).
+
+    The first Problem commits, then abandon + cleanup run before the second
+    admission reads its crop from the stale batch snapshot. The missing crop
+    maps to a per-item failure instead of a 500 that would hide the committed
+    first result.
+    """
+    import app.presentation.bulk_ingestion as bulk_module
+    from app.infrastructure.ingestion import run_batch_cleanup
+    from app.infrastructure.worker.extraction_worker import process_item
+
+    _enable_variant_profiles(bulk_app)
+    batch_id, _, item_id_a = await _create_variant_batch(
+        authenticated_bulk_client, bulk_app, helper_vlm
+    )
+    database = bulk_app.state.fake_database
+    storage: FakeStorage = bulk_app.state.fake_storage
+    user_id = (await database["users"].find_one({"username": "student1"}))["_id"]
+
+    # Second committed + extracted item on the same batch.
+    upload_response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images",
+        files={"images": ("second.png", make_valid_png_bytes(), "image/png")},
+    )
+    assert upload_response.status_code == 201
+    image_id_b = upload_response.json()["batch"]["images"][-1]["imageId"]
+    helper_vlm.responses.append(
+        make_detection_result(subject="math", boxes=[ProblemBox(x=0, y=0, width=1, height=1)])
+    )
+    assert (
+        await authenticated_bulk_client.post(
+            f"/api/v1/ingestion-batches/{batch_id}/images/{image_id_b}/detect"
+        )
+    ).status_code == 200
+    commit_response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images/{image_id_b}/commit"
+    )
+    assert commit_response.status_code == 200
+    item_id_b = next(
+        item["itemId"]
+        for item in commit_response.json()["batch"]["items"]
+        if item["imageId"] == image_id_b
+    )
+
+    from app.infrastructure.ingestion.repository import claim_item
+
+    math_vlm = bulk_app.state.fake_math_ingestion_vlm
+    math_vlm.responses.append(make_extraction_result())
+    claimed_b = await claim_item(
+        database, ObjectId(batch_id), item_id_b, user_id,
+        lease_timeout_seconds=60, now=datetime.now(UTC),
+    )
+    assert claimed_b is not None
+    stored_batch = await database[INGESTION_BATCHES_COLLECTION].find_one(
+        {"_id": ObjectId(batch_id)}
+    )
+    await process_item(
+        claimed_b,
+        stored_batch,
+        database,
+        storage,
+        bulk_app.state.fake_math_ingestion_vlm,
+        bulk_app.state.fake_english_ingestion_vlm,
+        Settings(s3_bucket="learnloop-media"),
+    )
+
+    await _drive_to_ready_candidate(bulk_app, user_id, batch_id, item_id_a)
+    await _drive_to_ready_candidate(bulk_app, user_id, batch_id, item_id_b)
+
+    real_register = bulk_module.register_admitted_problem_tags
+
+    async def closing_register(*args: Any, **kwargs: Any) -> None:
+        # Runs after the first admission committed: close + cleanup race the
+        # loop before it reads the next item's crop.
+        await bulk_module.abandon_batch_repo(
+            database, batch_id, user_id, now=datetime.now(UTC)
+        )
+        await run_batch_cleanup(database, storage, now=datetime.now(UTC))
+        await real_register(*args, **kwargs)
+
+    monkeypatch.setattr(bulk_module, "register_admitted_problem_tags", closing_register)
+
+    response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/submit"
+    )
+    assert response.status_code == 200
+    summary = response.json()["submitSummary"]
+    first, second = summary["items"][0], summary["items"][1]
+    assert first["itemId"] == item_id_a
+    assert first["status"] == "submitted"
+    assert first["submittedProblemId"]
+    assert second["itemId"] == item_id_b
+    assert second["status"] == "submit-failed"
+    assert second["failureCode"] == "VARIANT_AUDIT_MISSING"
+
+    # The committed first result survives the raced cleanup.
+    assert await database["problems"].count_documents({}) == 1
+    audit_keys = [key for (_, key) in storage.objects if "/problems/audit/" in key]
+    assert len(audit_keys) == 1
