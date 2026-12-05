@@ -339,7 +339,7 @@ async def test_concurrent_variant_submits_complete_idempotently(
 
     async def submit() -> SubmitSummaryResponse:
         return await submit_batch(
-            str(batch_id), real_database, user, real_adapter, storage
+            str(batch_id), real_database, user, settings, real_adapter, storage
         )
 
     summaries = await asyncio.gather(submit(), submit())
