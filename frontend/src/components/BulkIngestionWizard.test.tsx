@@ -2099,7 +2099,7 @@ describe("BulkIngestionWizard", () => {
     });
   });
 
-  it("keeps the completed view and surfaces the error when abandoning fails", async () => {
+  it("keeps the retry control and surfaces the error when abandoning fails", async () => {
     mocks.getActiveBatch.mockResolvedValue({
       batch: makeBatch({
         status: "active",
@@ -2108,9 +2108,9 @@ describe("BulkIngestionWizard", () => {
         items: [submittedItem()],
       }),
     });
-    mocks.abandonBatch.mockRejectedValue(
-      new ApiError("close failed", 500, "INTERNAL_ERROR"),
-    );
+    mocks.abandonBatch
+      .mockRejectedValueOnce(new ApiError("close failed", 500, "INTERNAL_ERROR"))
+      .mockResolvedValueOnce({ batch: makeBatch({ status: "expired" }) });
 
     render(<BulkIngestionWizard />);
     await waitFor(() => {
@@ -2119,13 +2119,59 @@ describe("BulkIngestionWizard", () => {
 
     fireEvent.click(screen.getByTestId("bulk-wizard-start-new"));
 
+    // The close error appears beside the button; the completion view and its
+    // retry control stay available (a global error would replace the view).
     await waitFor(() => {
-      expect(screen.getByText("close failed")).toBeInTheDocument();
+      expect(screen.getByTestId("bulk-wizard-close-error")).toHaveTextContent(
+        "close failed",
+      );
     });
-    // State is not wiped: no reset to the mode-selection step, so the
-    // orphaned batch cannot be silently replaced.
-    expect(screen.queryByTestId("bulk-wizard-mode-original")).not.toBeInTheDocument();
+    expect(screen.getByTestId("bulk-wizard-complete")).toBeInTheDocument();
+    const retry = screen.getByTestId(
+      "bulk-wizard-start-new",
+    ) as HTMLButtonElement;
+    expect(retry.disabled).toBe(false);
+
+    // Retrying succeeds without leaving the page.
+    fireEvent.click(retry);
+    await waitFor(() => {
+      expect(mocks.abandonBatch).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-mode-original")).toBeInTheDocument();
+    });
     expect(mocks.createBatch).not.toHaveBeenCalled();
+  });
+
+  it("sends a single abandon request while a close is pending", async () => {
+    mocks.getActiveBatch.mockResolvedValue({
+      batch: makeBatch({
+        status: "active",
+        ingestionMode: "original",
+        images: [committedImage()],
+        items: [submittedItem()],
+      }),
+    });
+    mocks.abandonBatch.mockImplementation(
+      () => new Promise(() => {}), // never resolves: the request stays pending
+    );
+
+    render(<BulkIngestionWizard />);
+    await waitFor(() => {
+      expect(screen.getByTestId("bulk-wizard-complete")).toBeInTheDocument();
+    });
+
+    const startNew = screen.getByTestId(
+      "bulk-wizard-start-new",
+    ) as HTMLButtonElement;
+    fireEvent.click(startNew);
+    fireEvent.click(startNew);
+
+    await waitFor(() => {
+      expect(mocks.abandonBatch).toHaveBeenCalledTimes(1);
+    });
+    expect(startNew.disabled).toBe(true);
+    expect(screen.queryByTestId("bulk-wizard-mode-original")).not.toBeInTheDocument();
   });
 
   it("skips abandoning when the batch is already closed", async () => {

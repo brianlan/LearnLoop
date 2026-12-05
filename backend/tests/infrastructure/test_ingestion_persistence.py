@@ -24,6 +24,7 @@ from app.infrastructure.ingestion import (
 )
 from app.infrastructure.ingestion.repository import (
     INGESTION_BATCHES_COLLECTION,
+    BatchClosedError,
     commit_image_boxes,
     delete_batch_image,
     mark_item_deleted,
@@ -962,6 +963,53 @@ async def test_mark_item_deleted_keeps_batch_active_while_images_pending(
     loaded = await get_batch(database, batch["_id"], user_id)
     assert loaded is not None
     assert loaded["status"] == BatchState.ACTIVE.value
+
+
+@pytest.mark.asyncio
+async def test_add_source_image_rejects_closed_batch(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch = await create_batch(database, user_id, settings, now=NOW)
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"status": BatchState.EXPIRED.value}},
+    )
+
+    with pytest.raises(BatchClosedError):
+        await add_source_image(
+            database, batch["_id"], user_id, _source_image(), order=0, now=NOW
+        )
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["images"] == []
+
+
+@pytest.mark.asyncio
+async def test_undo_item_deletion_rejects_completed_batch(
+    database: FakeDatabase, user_id: ObjectId, settings: Settings
+) -> None:
+    batch, image, items = await _batch_with_two_items(database, user_id, settings)
+    marked = [
+        {**item, "status": ItemState.SUBMITTED.value} if i == 0 else item
+        for i, item in enumerate(items)
+    ]
+    await database["ingestion_batches"].update_one(
+        {"_id": batch["_id"]},
+        {"$set": {"items": marked}},
+    )
+    assert await mark_item_deleted(database, batch["_id"], user_id, items[1]["itemId"], now=NOW) is True
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.COMPLETED.value
+
+    # An undo racing past the route guard must not restore work into a
+    # completed batch (#726): the write requires active status.
+    assert await undo_item_deletion(
+        database, batch["_id"], user_id, items[1]["itemId"], now=NOW
+    ) is False
+    loaded = await get_batch(database, batch["_id"], user_id)
+    assert loaded is not None
+    assert loaded["status"] == BatchState.COMPLETED.value
 
 
 @pytest.mark.asyncio

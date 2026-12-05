@@ -33,6 +33,16 @@ from .documents import (
 
 INGESTION_BATCHES_COLLECTION = "ingestion_batches"
 
+# Shared per-user claim write for single-active-batch creation (#726):
+# every create transaction touches this per-user document so concurrent
+# transactions conflict (even when no active batch exists yet) and
+# ``with_transaction`` serializes them via its retry.
+INGESTION_BATCH_OWNERS_COLLECTION = "ingestion_batch_owners"
+
+
+class BatchClosedError(ValueError):
+    """The owned batch exists but is no longer active (closed concurrently)."""
+
 BATCH_INDEXES = [
     {
         "keys": [("userId", ASCENDING), ("status", ASCENDING), ("expiresAt", ASCENDING)],
@@ -137,6 +147,7 @@ async def supersede_active_batches_for_user(
     *,
     closed_reason: str,
     now: datetime | None = None,
+    session: Any | None = None,
 ) -> int:
     """Close every current active batch for a user (single-active-batch #726).
 
@@ -152,7 +163,8 @@ async def supersede_active_batches_for_user(
         "userId": user_id,
         "status": BatchState.ACTIVE.value,
     }
-    for batch in await _collection(database).find(query).to_list(length=None):
+    batches = await _collection(database).find(query, session=session).to_list(length=None)
+    for batch in batches:
         result = await _collection(database).update_one(
             {
                 "_id": batch["_id"],
@@ -166,6 +178,7 @@ async def supersede_active_batches_for_user(
                 },
                 "$inc": {"revision": 1},
             },
+            session=session,
         )
         if result.matched_count == 1:
             superseded += 1
@@ -179,17 +192,34 @@ async def create_batch(
     *,
     ingestion_mode: IngestionMode = IngestionMode.ORIGINAL,
     now: datetime | None = None,
+    session: Any | None = None,
 ) -> Document:
+    """Insert a new batch, superseding prior active batches.
+
+    Pass ``session`` (from ``with_transaction``) to make supersede + insert
+    atomic: a failed insert rolls the closure back, and concurrent creates
+    serialize on the per-user claim write in ``INGESTION_BATCH_OWNERS_COLLECTION``
+    (with_transaction retries the write-conflict loser, which then supersedes
+    the winner's batch). Without a session (fakes/tests) the supersede still
+    runs but is not atomic with the insert.
+    """
     current = now or _now()
     ttl_seconds = settings.bulk_ingestion_batch_ttl_seconds
     batch_id = ObjectId()
-    # Single active batch per user: supersede prior active batches before the
-    # insert so a stale batch can never shadow the new one on reload.
+    # Single active batch per user: claim + supersede + insert commit together
+    # so a stale batch can never shadow the new one on reload (#726).
+    await _collection(database).update_one(
+        {"_id": str(user_id)},
+        {"$set": {"activeBatchId": batch_id, "updatedAt": current}},
+        upsert=True,
+        session=session,
+    )
     await supersede_active_batches_for_user(
         database,
         user_id,
         closed_reason="superseded",
         now=current,
+        session=session,
     )
     document = build_batch_document(
         batch_id=batch_id,
@@ -198,7 +228,7 @@ async def create_batch(
         now=current,
         ingestion_mode=ingestion_mode.value,
     )
-    await _collection(database).insert_one(document)
+    await _collection(database).insert_one(document, session=session)
     return document
 
 
@@ -237,14 +267,15 @@ async def abandon_batch(
     user_id: Any,
     *,
     now: datetime | None = None,
-) -> None:
+) -> Document:
     """Explicitly close one owned active batch ("Start a new batch", #726).
 
-    Idempotent: an already-closed (abandoned/completed/expired) owned batch is
-    a no-op; a missing or foreign batch raises the ``ValueError`` contract.
+    Returns the updated document. Idempotent: an already-closed
+    (abandoned/completed/expired) owned batch is returned unchanged; a
+    missing or foreign batch raises the ``ValueError`` contract.
     """
     current = now or _now()
-    result = await _collection(database).update_one(
+    updated = await _collection(database).find_one_and_update(
         {
             "_id": _object_id(batch_id),
             "userId": user_id,
@@ -258,11 +289,14 @@ async def abandon_batch(
             },
             "$inc": {"revision": 1},
         },
+        return_document=ReturnDocument.AFTER,
     )
-    if result.matched_count == 0:
-        batch = await get_batch(database, batch_id, user_id)
-        if batch is None:
-            raise ValueError("Batch not found")
+    if updated is not None:
+        return updated
+    batch = await get_batch(database, batch_id, user_id)
+    if batch is None:
+        raise ValueError("Batch not found")
+    return batch
 
 
 # Bound for optimistic-concurrency retries (guarded read-compute-write
@@ -305,7 +339,14 @@ async def add_source_image(
     )
 
     result = await _collection(database).update_one(
-        {"_id": _object_id(batch_id), "userId": user_id},
+        {
+            "_id": _object_id(batch_id),
+            "userId": user_id,
+            # Fence against a close that raced the upload route guard (#726):
+            # media must never land on a closed batch, where cleanup can
+            # already have taken its snapshot.
+            "status": BatchState.ACTIVE.value,
+        },
         {
             "$push": {"images": image_document},
             "$set": {"updatedAt": current},
@@ -313,7 +354,12 @@ async def add_source_image(
         },
     )
     if result.matched_count == 0:
-        raise ValueError("Batch not found")
+        batch = await _collection(database).find_one(
+            {"_id": _object_id(batch_id), "userId": user_id}
+        )
+        if batch is None:
+            raise ValueError("Batch not found")
+        raise BatchClosedError("Batch is not active")
     return image_document
 
 
@@ -929,58 +975,32 @@ async def update_item_draft(
     return None
 
 
-async def _complete_batch_if_no_work_remains(
-    database: Any,
-    batch_id: str | ObjectId,
-    user_id: Any,
-    *,
-    now: datetime,
-) -> bool:
-    """Complete an active batch after item deletion when nothing is left to do.
+def _batch_complete_after_deletion(batch: Document, deleted_item_id: str) -> bool:
+    """Whether deleting ``deleted_item_id`` leaves an active batch with no work.
 
-    Deleting the last unsubmitted item (with no pending images) leaves
-    ``deriveStep`` at "complete" while MongoDB still says active, so reload
-    resumes a finished batch. Requires >=1 submitted item: an empty or
-    all-deleted batch stays active so ``undo_item_deletion`` keeps working
-    (the wizard closes it via /abandon instead).
+    No pending images may remain, >=1 item must be submitted, and every other
+    item must be submitted or deleted. Batches with 0 submitted items stay
+    active so ``undo_item_deletion`` keeps working (the wizard closes them
+    via /abandon instead).
     """
-    collection = _collection(database)
-    for _ in range(_MAX_OCC_ATTEMPTS):
-        batch = await _load_batch_for_update(database, batch_id, user_id)
-        if batch.get("status") != BatchState.ACTIVE.value:
-            return False
-        if any(
-            image.get("status") not in {ImageState.COMMITTED.value, ImageState.DELETED.value}
-            for image in batch.get("images", [])
-        ):
-            return False
-        has_submitted = False
-        all_done = True
-        for item in batch.get("items", []):
-            status = item.get("status")
-            if status == ItemState.DELETED.value:
-                continue
-            if status == ItemState.SUBMITTED.value:
-                has_submitted = True
-            else:
-                all_done = False
-        if not (has_submitted and all_done):
-            return False
-        result = await collection.update_one(
-            {
-                "_id": _object_id(batch_id),
-                "userId": user_id,
-                "status": BatchState.ACTIVE.value,
-                **_revision_guard(batch),
-            },
-            {
-                "$set": {"status": BatchState.COMPLETED.value, "updatedAt": now},
-                "$inc": {"revision": 1},
-            },
-        )
-        if result.matched_count == 1:
-            return True
-    raise RuntimeError("_complete_batch_if_no_work_remains lost too many races")
+    if any(
+        image.get("status") not in {ImageState.COMMITTED.value, ImageState.DELETED.value}
+        for image in batch.get("images", [])
+    ):
+        return False
+    has_submitted = False
+    all_done = True
+    for item in batch.get("items", []):
+        if item.get("itemId") == deleted_item_id:
+            continue  # the item being deleted in this same write
+        status = item.get("status")
+        if status == ItemState.DELETED.value:
+            continue
+        if status == ItemState.SUBMITTED.value:
+            has_submitted = True
+        else:
+            all_done = False
+    return has_submitted and all_done
 
 
 async def mark_item_deleted(
@@ -991,67 +1011,78 @@ async def mark_item_deleted(
     *,
     now: datetime,
 ) -> bool:
-    await _load_batch_for_update(database, batch_id, user_id)
+    """Delete one item, completing the batch in the same write when no work remains.
 
-    # A live submit reservation owns the item: deleting it mid-submit would
-    # strand the problem creation that reservation is about to commit (the
-    # ownership guard would pass, then deletion wins before the insert).
-    # Expired reservations belong to crashed submits and do not block.
-    live_reservation_block = {
-        "$or": [
-            {"variation.submitReservation": {"$in": [None]}},
-            {"variation.submitReservation.expiresAt": {"$lte": now}},
-        ],
-    }
+    One revision-guarded write sets the item's deletion and the optional
+    batch completion together, so the deletion can never land with the batch
+    stuck active (#726). Returns True for already-deleted/submitted items;
+    False when the item is missing, in a live submit reservation, or not in
+    a deletable state.
+    """
+    collection = _collection(database)
+    for _ in range(_MAX_OCC_ATTEMPTS):
+        batch = await _load_batch_for_update(database, batch_id, user_id)
+        item = _find_item(batch, item_id)
+        if item is None:
+            return False
+        status = item.get("status")
+        if status in {ItemState.DELETED.value, ItemState.SUBMITTED.value}:
+            return True
+        if status not in {
+            ItemState.QUEUED.value,
+            ItemState.EXTRACTING.value,
+            ItemState.READY.value,
+            ItemState.FAILED.value,
+            ItemState.SUBMIT_FAILED.value,
+        }:
+            return False
+        # ponytail: enumerated states; extend here when ItemState gains members.
 
-    # previousStatus must record the observed status, so each candidate state
-    # gets its own conditional attempt; the first match wins atomically.
-    # ponytail: enumerated states; extend here when ItemState gains members.
-    for status in (
-        ItemState.QUEUED.value,
-        ItemState.EXTRACTING.value,
-        ItemState.READY.value,
-        ItemState.FAILED.value,
-        ItemState.SUBMIT_FAILED.value,
-    ):
-        result = await _collection(database).find_one_and_update(
+        # A live submit reservation owns the item: deleting it mid-submit would
+        # strand the problem creation that reservation is about to commit (the
+        # ownership guard would pass, then deletion wins before the insert).
+        # Expired reservations belong to crashed submits and do not block.
+        reservation = (item.get("variation") or {}).get("submitReservation")
+        if reservation and reservation.get("expiresAt") is not None:
+            expires_at = reservation["expiresAt"]
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            if expires_at > now:
+                return False
+
+        set_fields: dict[str, Any] = {
+            "items.$.previousStatus": status,
+            "items.$.status": ItemState.DELETED.value,
+            "items.$.deletedAt": now,
+            "items.$.updatedAt": now,
+            "updatedAt": now,
+        }
+        if batch.get("status") == BatchState.ACTIVE.value and _batch_complete_after_deletion(
+            batch, item_id
+        ):
+            set_fields["status"] = BatchState.COMPLETED.value
+
+        result = await collection.update_one(
             {
                 "_id": _object_id(batch_id),
                 "userId": user_id,
+                **_revision_guard(batch),
                 "items": {
                     "$elemMatch": {
                         "itemId": item_id,
                         "status": status,
-                        **live_reservation_block,
                     }
                 },
             },
             {
-                "$set": {
-                    "items.$.previousStatus": status,
-                    "items.$.status": ItemState.DELETED.value,
-                    "items.$.deletedAt": now,
-                    "items.$.updatedAt": now,
-                    "updatedAt": now,
-                },
+                "$set": set_fields,
                 "$inc": {"revision": 1},
             },
         )
-        if result is not None:
-            await _complete_batch_if_no_work_remains(database, batch_id, user_id, now=now)
+        if result.matched_count == 1:
             return True
-
-    final = await _load_batch_for_update(database, batch_id, user_id)
-    item = next(
-        (i for i in final.get("items", []) if i.get("itemId") == item_id),
-        None,
-    )
-    if item is not None and item.get("status") in {
-        ItemState.DELETED.value,
-        ItemState.SUBMITTED.value,
-    }:
-        return True
-    return False
+        # Lost race: another writer changed the batch; re-read and re-decide.
+    raise RuntimeError("mark_item_deleted lost too many races")
 
 
 async def undo_item_deletion(
@@ -1097,6 +1128,9 @@ async def undo_item_deletion(
         {
             "_id": _object_id(batch_id),
             "userId": user_id,
+            # Require active status in the write: an undo that raced past the
+            # route guard must not restore work into a completed batch (#726).
+            "status": BatchState.ACTIVE.value,
             "items": {
                 "$elemMatch": {
                     "itemId": item_id,

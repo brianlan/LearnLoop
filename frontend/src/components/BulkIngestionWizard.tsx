@@ -137,6 +137,10 @@ export function BulkIngestionWizard({
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string>("");
   const [uploadError, setUploadError] = useState<string>("");
+  // Close-failure stays beside the Start-a-new-batch button so the button
+  // remains available for retry (a global error would replace the view).
+  const [closeError, setCloseError] = useState<string>("");
+  const [isClosingBatch, setIsClosingBatch] = useState(false);
   const extractionStartedForBatch = useRef<Set<string>>(new Set());
   const latestBatchRef = useRef<BulkBatch | null>(null);
 
@@ -245,24 +249,30 @@ export function BulkIngestionWizard({
   // is shown before the next batch is created (mode always precedes
   // creation and defaults back to Original). An active batch is closed on
   // the backend first (#726) so it can never shadow the next one on reload.
+  // Pending state disables the control so overlapping clicks cannot send
+  // two closures or reset the wizard after a replacement was created.
   const handleStartNewBatch = useCallback(async () => {
-    setError("");
+    if (isClosingBatch) return;
+    setCloseError("");
     setUploadError("");
     if (batch?.status === "active") {
+      setIsClosingBatch(true);
       try {
         await abandonBatch(batch.id);
       } catch (err) {
-        setError(
+        setCloseError(
           err instanceof Error ? err.message : "Failed to close the previous batch",
         );
         return;
+      } finally {
+        setIsClosingBatch(false);
       }
     }
     latestBatchRef.current = null;
     setBatch(null);
     setStep("upload");
     setMode("original");
-  }, [batch]);
+  }, [batch, isClosingBatch]);
 
   const handleUploadFiles = useCallback(
     async (files: FileList | null) => {
@@ -653,15 +663,27 @@ export function BulkIngestionWizard({
         >
           {submittedCount} problem(s) created
         </p>
-        <div style={{ display: "flex", gap: "12px", justifyContent: "center", marginTop: "16px" }}>
-          <button type="button" onClick={handleStartNewBatch} data-testid="bulk-wizard-start-new">
-            Start a new batch
-          </button>
-          {onComplete && (
-            <button type="button" onClick={onComplete} data-testid="bulk-wizard-finish">
-              Finish
-            </button>
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "8px", marginTop: "16px" }}>
+          {closeError && (
+            <p data-testid="bulk-wizard-close-error" style={{ color: "var(--color-error, #dc2626)" }}>
+              {closeError}
+            </p>
           )}
+          <div style={{ display: "flex", gap: "12px", justifyContent: "center" }}>
+            <button
+              type="button"
+              onClick={handleStartNewBatch}
+              data-testid="bulk-wizard-start-new"
+              disabled={isClosingBatch}
+            >
+              Start a new batch
+            </button>
+            {onComplete && (
+              <button type="button" onClick={onComplete} data-testid="bulk-wizard-finish">
+                Finish
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );

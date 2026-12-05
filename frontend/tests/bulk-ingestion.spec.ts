@@ -1,4 +1,5 @@
 import { expect, test, type APIRequestContext } from "@playwright/test";
+import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import {
@@ -493,38 +494,64 @@ test.describe("Bulk ingestion E2E", () => {
 
     const session = await createSession(request);
     await addAuthenticatedSession(page, session);
+    const headers = { Cookie: session.cookieHeader };
 
-    await uploadImages(page, ["problem-a.png"]);
-    const imageCards = page.locator('[data-testid^="bulk-detect-image-"]');
-    const imageId = (await imageCards.first().getAttribute("data-testid"))!.replace(
-      "bulk-detect-image-",
-      "",
+    // Set up the stuck batch through the real batch endpoints: committing an
+    // image with zero boxes leaves the wizard at "All items submitted" while
+    // the backend batch stays active (#726).
+    await resetFakeVlm(request);
+    const created = await request.post(`${API_BASE}/ingestion-batches`, {
+      headers,
+      data: { ingestionMode: "original" },
+    });
+    await expect(created, "create stuck batch").toBeOK();
+    const stuckBatchId = ((await created.json()) as { batch: { id: string } }).batch.id;
+
+    const png = fs.readFileSync(fixture("problem-a.png"));
+    const upload = await request.post(
+      `${API_BASE}/ingestion-batches/${stuckBatchId}/images`,
+      {
+        headers,
+        multipart: {
+          images: { name: "problem-a.png", mimeType: "image/png", buffer: png },
+        },
+      },
     );
+    await expect(upload, "upload image").toBeOK();
+    const imageId = (
+      (await upload.json()) as { batch: { images: Array<{ imageId: string }> } }
+    ).batch.images[0].imageId;
 
-    await page.getByTestId(`bulk-detect-run-${imageId}`).click();
-    await expect(
-      page.getByTestId(`bulk-detect-status-${imageId}`),
-      "detect image",
-    ).toHaveText("Review boxes", { timeout: 15000 });
+    const detect = await request.post(
+      `${API_BASE}/ingestion-batches/${stuckBatchId}/images/${imageId}/detect`,
+      { headers },
+    );
+    await expect(detect, "detect boxes").toBeOK();
 
-    // Commit 0 boxes: delete every detected box, save, then commit. The
-    // wizard lands on "All items submitted" while the backend batch stays
-    // active (#726).
-    const deleteBox = page.locator('[data-testid^="delete-box-"]');
-    while ((await deleteBox.count()) > 0) {
-      await deleteBox.first().click();
-      await page.waitForTimeout(100);
-    }
-    await page.getByTestId(`bulk-detect-save-${imageId}`).click();
-    await page.getByTestId(`bulk-detect-commit-${imageId}`).click();
+    const saveBoxes = await request.patch(
+      `${API_BASE}/ingestion-batches/${stuckBatchId}/images/${imageId}`,
+      { headers, data: { boxes: [], subject: "math" } },
+    );
+    await expect(saveBoxes, "save zero boxes").toBeOK();
+    const commit = await request.post(
+      `${API_BASE}/ingestion-batches/${stuckBatchId}/images/${imageId}/commit`,
+      { headers },
+    );
+    await expect(commit, "commit zero boxes").toBeOK();
 
-    const stuckBatchId = await getActiveBatchId(request, session);
+    await page.goto("/ingest");
     await expect(page.getByTestId("bulk-wizard-complete")).toBeVisible();
 
-    // Start a new batch closes the stuck batch on the backend before the
-    // next one is created.
+    // Start a new batch closes the stuck batch on the backend. Assert /active
+    // no longer returns it BEFORE creating the replacement, so create-time
+    // superseding cannot mask missing abandon wiring.
     await page.getByTestId("bulk-wizard-start-new").click();
     await expect(page.getByTestId("bulk-wizard-create-batch")).toBeVisible();
+    const activeAfterClose = await request.get(`${API_BASE}/ingestion-batches/active`, {
+      headers,
+    });
+    expect(activeAfterClose.status(), "old batch no longer active").toBe(404);
+
     await page.getByTestId("bulk-wizard-create-batch").click();
     await waitForStep(page, "upload");
     await page
@@ -544,7 +571,7 @@ test.describe("Bulk ingestion E2E", () => {
 
     const oldBatch = await request.get(
       `${API_BASE}/ingestion-batches/${stuckBatchId}`,
-      { headers: { Cookie: session.cookieHeader } },
+      { headers },
     );
     await expect(oldBatch, "fetch abandoned batch").toBeOK();
     const oldPayload = await oldBatch.json();

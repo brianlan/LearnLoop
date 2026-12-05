@@ -295,6 +295,79 @@ async def test_single_active_batch_indexes_supersede_and_newest_first_active(
 
 
 @pytest.mark.asyncio
+async def test_concurrent_create_batch_transactions_leave_single_active(
+    real_database: Any, user_id: ObjectId, settings: Settings
+) -> None:
+    """Overlapping creates serialize on the per-user claim write (#726)."""
+    now = datetime.now(UTC)
+
+    async def _create() -> Any:
+        async with real_database.client.start_session() as session:
+
+            async def _txn(txn_session: Any) -> Any:
+                return await create_batch(
+                    real_database, user_id, settings, now=now, session=txn_session
+                )
+
+            return await session.with_transaction(_txn)
+
+    results = await asyncio.gather(_create(), _create(), _create())
+    assert len({str(batch["_id"]) for batch in results}) == 3
+
+    actives = (
+        await real_database[INGESTION_BATCHES_COLLECTION]
+        .find({"userId": user_id, "status": "active"})
+        .to_list(length=None)
+    )
+    assert len(actives) == 1
+    superseded = (
+        await real_database[INGESTION_BATCHES_COLLECTION]
+        .find({"userId": user_id, "status": "expired", "closedReason": "superseded"})
+        .to_list(length=None)
+    )
+    assert len(superseded) == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_create_batch_transaction_rolls_back_supersede(
+    real_database: Any,
+    user_id: ObjectId,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replacement whose insert fails must not expire the previous batch."""
+    first = await create_batch(real_database, user_id, settings, now=NOW)
+
+    def failing_build(**kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("simulated replacement failure")
+
+    monkeypatch.setattr(ingestion_repository, "build_batch_document", failing_build)
+
+    async def _create() -> Any:
+        async with real_database.client.start_session() as session:
+
+            async def _txn(txn_session: Any) -> Any:
+                return await create_batch(
+                    real_database,
+                    user_id,
+                    settings,
+                    now=NOW + timedelta(seconds=1),
+                    session=txn_session,
+                )
+
+            return await session.with_transaction(_txn)
+
+    with pytest.raises(RuntimeError):
+        await _create()
+    monkeypatch.undo()
+
+    loaded = await get_batch(real_database, first["_id"], user_id)
+    assert loaded is not None
+    # The supersede rolled back with the failed insert.
+    assert loaded["status"] == "active"
+
+
+@pytest.mark.asyncio
 async def test_concurrent_distinct_item_draft_updates_both_survive(
     real_database: Any,
     user_id: ObjectId,

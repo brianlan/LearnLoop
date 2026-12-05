@@ -29,6 +29,7 @@ from app.infrastructure.ingestion.documents import build_source_image
 from app.infrastructure.ingestion.image_size import get_image_size
 from app.infrastructure.ingestion.pdf import PdfRenderError, render_pdf_pages
 from app.infrastructure.ingestion.repository import (
+    BatchClosedError,
     abandon_batch as abandon_batch_repo,
     add_source_image,
     commit_image_boxes,
@@ -56,6 +57,7 @@ from app.infrastructure.ingestion.repository import (
     update_item_draft_variant,
 )
 from app.infrastructure.storage.mongo import Document
+from app.infrastructure.storage.s3 import StorageObjectNotFoundError
 from app.infrastructure.vlm.base_client import BaseVLMError
 from app.infrastructure.vlm.variant_client import (
     VariantVLMError,
@@ -186,6 +188,14 @@ class _UploadPayload(NamedTuple):
     extension: str
 
 
+def _delete_media_object(storage: Any, bucket: str, object_key: str) -> None:
+    """Best-effort removal of an upload whose fenced append was rejected."""
+    try:
+        storage.delete_object(bucket, object_key)
+    except StorageObjectNotFoundError:
+        return
+
+
 async def _expand_upload(
     upload: UploadFile,
     settings: Settings,
@@ -244,6 +254,7 @@ async def create_batch(
     database: DatabaseDependency,
     user: CurrentUserDependency,
     settings: SettingsDependency,
+    adapter: AdapterDependency,
     request: CreateBatchRequest | None = None,
 ) -> BatchResponse:
     mode = request.ingestionMode if request is not None else IngestionMode.ORIGINAL
@@ -255,7 +266,21 @@ async def create_batch(
             "INVALID_INGESTION_MODE",
             "ingestionMode must be one of: original, data-only, transfer-variant",
         )
-    batch = await create_batch_repo(database, user["_id"], settings, ingestion_mode=mode)
+    # Claim + supersede + insert commit atomically (#726): a failed insert
+    # rolls the closure back and concurrent creates serialize on the per-user
+    # claim write instead of leaving two active batches.
+    async with adapter.start_session() as session:
+
+        async def _transaction(txn_session: Any) -> Document:
+            return await create_batch_repo(
+                database,
+                user["_id"],
+                settings,
+                ingestion_mode=mode,
+                session=txn_session,
+            )
+
+        batch = await session.with_transaction(_transaction)
     return BatchResponse(**serialize_batch(batch))
 
 
@@ -282,11 +307,9 @@ async def abandon_batch(
     guard returns 404 for other users' batches.
     """
     await _load_owned_batch_for_read(database, batch_id, user["_id"])
-    await abandon_batch_repo(database, batch_id, user["_id"], now=datetime.now(UTC))
-
-    updated_batch = await get_batch(database, batch_id, user["_id"])
-    if updated_batch is None:
-        raise ApiError(404, "NOT_FOUND", "Batch not found")
+    updated_batch = await abandon_batch_repo(
+        database, batch_id, user["_id"], now=datetime.now(UTC)
+    )
     return BatchResponse(**serialize_batch(updated_batch))
 
 
@@ -339,14 +362,25 @@ async def upload_batch_images(
             width=payload.width,
             height=payload.height,
         )
-        await add_source_image(
-            database,
-            batch_id,
-            user["_id"],
-            source_image,
-            order=existing_count + offset,
-            now=now,
-        )
+        try:
+            await add_source_image(
+                database,
+                batch_id,
+                user["_id"],
+                source_image,
+                order=existing_count + offset,
+                now=now,
+            )
+        except BatchClosedError:
+            # A close raced the route guard (#726): the fenced append refused
+            # the media, so remove the just-uploaded object instead of
+            # leaving it orphaned on a closed batch.
+            _delete_media_object(s3_storage, settings.s3_bucket, object_key)
+            raise ApiError(
+                409,
+                "INVALID_BATCH_STATE",
+                "Batch is not active",
+            )
 
     updated_batch = await get_batch(database, batch_id, user["_id"])
     if updated_batch is None:

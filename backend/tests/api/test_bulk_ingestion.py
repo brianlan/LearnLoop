@@ -424,6 +424,69 @@ async def test_abandon_batch_enforces_ownership(
     assert response.json()["error"]["code"] == "NOT_FOUND"
 
 
+class CloseDuringUploadStorage(FakeStorage):
+    """Simulates a concurrent tab closing the batch after the route guard (#726).
+
+    The first put_object marks the batch closed directly in the fake database,
+    so the fenced append (not the route guard) must reject the media.
+    """
+
+    def __init__(self, database: FakeDatabase, batch_id: str) -> None:
+        super().__init__()
+        self._database = database
+        self._batch_id = batch_id
+        self._closed = False
+
+    def put_object(
+        self, bucket: str, object_key: str, payload: bytes, content_type: str | None
+    ) -> None:
+        super().put_object(bucket, object_key, payload, content_type)
+        if not self._closed:
+            self._closed = True
+            for document in self._database["ingestion_batches"]._documents:
+                if str(document["_id"]) == self._batch_id:
+                    document["status"] = "expired"
+                    document["closedReason"] = "abandoned"
+
+    def delete_object(self, bucket: str, object_key: str) -> None:
+        self.objects.pop((bucket, object_key), None)
+        self.get_calls.append((bucket, object_key))
+
+
+@pytest.mark.asyncio
+async def test_upload_to_batch_closed_mid_request_rejects_and_removes_media(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+) -> None:
+    create_response = await authenticated_bulk_client.post("/api/v1/ingestion-batches")
+    batch_id = create_response.json()["batch"]["id"]
+
+    racing_storage = CloseDuringUploadStorage(bulk_app.state.fake_database, batch_id)
+    bulk_app.state.fake_storage = racing_storage
+    bulk_app.dependency_overrides[get_s3_storage] = lambda: racing_storage
+
+    response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images",
+        files={"images": ("test.png", make_png_bytes(), "image/png")},
+    )
+
+    # The route guard passed, then the close landed before the append: the
+    # fenced append refused the media and the object was removed (#726).
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "INVALID_BATCH_STATE"
+
+    database: FakeDatabase = bulk_app.state.fake_database
+    stored = await database["ingestion_batches"].find_one({"_id": ObjectId(batch_id)})
+    assert stored is not None
+    assert stored["status"] == "expired"
+    assert stored["images"] == []
+
+    assert racing_storage.put_calls, "upload reached object storage"
+    bucket, object_key = racing_storage.put_calls[-1][0], racing_storage.put_calls[-1][1]
+    with pytest.raises(StorageObjectNotFoundError):
+        racing_storage.get_object(bucket, object_key)
+
+
 @pytest.mark.asyncio
 async def test_abandon_batch_requires_authentication(
     bulk_client: AsyncClient,
