@@ -7,6 +7,46 @@ class InvalidBoxError(ValueError):
     pass
 
 
+HORIZONTAL_MARGIN_RATIO = 0.05
+VERTICAL_MARGIN_RATIO = 0.02
+
+
+def expand_boxes_with_margins(
+    boxes: list[dict[str, Any]],
+    image_width: int | None,
+    image_height: int | None,
+) -> list[dict[str, Any]]:
+    """Expand boxes by image-relative margins, clamped to image bounds.
+
+    Mirrors ``frontend/src/utils/boxGeometry.ts#expandBoxWithMargins`` so
+    server-persisted boxes match what clients rendered in #479; expansion is
+    skipped for zero or missing dimensions.
+    """
+    if (
+        image_width is None
+        or image_height is None
+        or image_width <= 0
+        or image_height <= 0
+    ):
+        return list(boxes)
+
+    horizontal_margin = image_width * HORIZONTAL_MARGIN_RATIO
+    vertical_margin = image_height * VERTICAL_MARGIN_RATIO
+
+    expanded: list[dict[str, Any]] = []
+    for box in boxes:
+        x = max(0.0, float(box["x"]) - horizontal_margin)
+        y = max(0.0, float(box["y"]) - vertical_margin)
+        width = float(box["width"]) + horizontal_margin * 2
+        height = float(box["height"]) + vertical_margin * 2
+        if x + width > image_width:
+            width = image_width - x
+        if y + height > image_height:
+            height = image_height - y
+        expanded.append({**box, "x": x, "y": y, "width": width, "height": height})
+    return expanded
+
+
 def validate_boxes(
     boxes: list[dict[str, Any]],
     image_width: int | None,

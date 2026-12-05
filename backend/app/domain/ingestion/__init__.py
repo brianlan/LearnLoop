@@ -1,6 +1,6 @@
 """Ingestion domain namespace."""
 
-from .boxes import InvalidBoxError, validate_boxes
+from .boxes import InvalidBoxError, expand_boxes_with_margins, validate_boxes
 from .state import (
     BatchState,
     ImageState,

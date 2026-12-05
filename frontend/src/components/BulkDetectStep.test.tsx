@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, screen, cleanup, waitFor } from "@testing-library/react";
+import { render, screen, cleanup, waitFor, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { BulkDetectStep } from "./BulkDetectStep";
 import type { BulkBatch, BulkImage } from "@/types/bulkIngestion";
@@ -97,5 +97,96 @@ describe("BulkDetectStep `s` shortcut", () => {
     strayInput.focus();
     await user.keyboard("s");
     expect(props.onSaveBoxes).not.toHaveBeenCalled();
+  });
+});
+
+describe("BulkDetectStep detecting poll (#727)", () => {
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  function renderPolling(onRefresh: ReturnType<typeof vi.fn>) {
+    const props = {
+      batch: makeBatch([readyImage({ status: "detecting" })]),
+      isLoading: false,
+      onDetect: vi.fn(),
+      onSaveBoxes: vi.fn(),
+      onCommit: vi.fn(),
+      onDelete: vi.fn(),
+      onRefresh,
+    };
+    return props;
+  }
+
+  it("polls onRefresh every 2.5s while an image is detecting and stops when done", () => {
+    vi.useFakeTimers();
+    const onRefresh = vi.fn();
+    const props = renderPolling(onRefresh);
+    const { rerender } = render(<BulkDetectStep {...props} />);
+
+    act(() => {
+      vi.advanceTimersByTime(2500);
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(onRefresh).toHaveBeenCalledWith("batch-1");
+    act(() => {
+      vi.advanceTimersByTime(2500);
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(2);
+
+    // Detection finished: no actionable image is detecting anymore.
+    rerender(
+      <BulkDetectStep {...props} batch={makeBatch([readyImage()])} />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(7500);
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops polling on unmount", () => {
+    vi.useFakeTimers();
+    const onRefresh = vi.fn();
+    const props = renderPolling(onRefresh);
+    const { unmount } = render(<BulkDetectStep {...props} />);
+
+    act(() => {
+      vi.advanceTimersByTime(2500);
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    unmount();
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not poll when no image is detecting or the batch is inactive", () => {
+    vi.useFakeTimers();
+    const onRefresh = vi.fn();
+    render(
+      <BulkDetectStep
+        {...renderPolling(onRefresh)}
+        batch={makeBatch([readyImage()])}
+      />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(7500);
+    });
+    expect(onRefresh).not.toHaveBeenCalled();
+
+    cleanup();
+    const inactiveProps = renderPolling(onRefresh);
+    render(
+      <BulkDetectStep
+        {...inactiveProps}
+        batch={{ ...inactiveProps.batch, status: "expired" }}
+      />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(7500);
+    });
+    expect(onRefresh).not.toHaveBeenCalled();
   });
 });

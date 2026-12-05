@@ -29,12 +29,13 @@ async function resetFakeVlm(request: APIRequestContext) {
 
 async function setFakeVlmOverride(
   request: APIRequestContext,
-  mode: "fail" | "invalid",
+  mode: "fail" | "invalid" | "delay",
   type: "detection" | "extraction" | "classification" | "grading",
   remaining = 1,
+  delayMs?: number,
 ) {
   const response = await request.post(`${FAKE_VLM_BASE}/_control`, {
-    data: { mode, type, remaining },
+    data: { mode, type, remaining, delayMs },
   });
   expect(response.ok(), "set fake VLM override").toBe(true);
 }
@@ -275,6 +276,60 @@ test.describe("Bulk ingestion E2E", () => {
 
     await page.reload();
     await submitBatchAndVerifyCount(page, 1);
+  });
+
+  test("recovers detection after reloading mid-detection (#727)", async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(60000);
+
+    const session = await createSession(request);
+    await addAuthenticatedSession(page, session);
+
+    await uploadImages(page, ["problem-a.png"]);
+    const imageCards = page.locator('[data-testid^="bulk-detect-image-"]');
+    const count = await imageCards.count();
+    expect(count, "images to detect").toBeGreaterThan(0);
+    const testId = await imageCards.first().getAttribute("data-testid");
+    const imageId = testId!.replace("bulk-detect-image-", "");
+
+    // Keep detection in flight so the reload lands mid-detection.
+    await setFakeVlmOverride(request, "delay", "detection", 1, 8000);
+    await page.getByTestId(`bulk-detect-run-${imageId}`).click();
+
+    // The original tab keeps its uploaded snapshot until the synchronous
+    // POST returns, so synchronize on the server having claimed the image.
+    const batchId = await getActiveBatchId(request, session);
+    await expect
+      .poll(async () => {
+        const response = await request.get(
+          `${API_BASE}/ingestion-batches/${batchId}`,
+          { headers: { Cookie: session.cookieHeader } },
+        );
+        expect(response, "fetch batch during detection").toBeOK();
+        const payload = await response.json();
+        const image = (payload.batch?.images ?? []).find(
+          (candidate: { imageId: string }) => candidate.imageId === imageId,
+        );
+        return image?.status;
+      })
+      .toBe("detecting");
+
+    await page.reload();
+    await waitForStep(page, "detect");
+    await expect(page.getByTestId(`bulk-detect-status-${imageId}`)).toHaveText(
+      "Detecting boxes...",
+    );
+
+    // Polling picks up the finished backend detection without a second reload.
+    await expect(page.getByTestId(`bulk-detect-status-${imageId}`)).toHaveText(
+      "Review boxes",
+      { timeout: 15000 },
+    );
+    await expect(
+      page.getByTestId(`bulk-detect-commit-${imageId}`),
+    ).toBeEnabled();
   });
 
   test("keeps review editors focused while autosaving", async ({
