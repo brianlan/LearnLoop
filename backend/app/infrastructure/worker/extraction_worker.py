@@ -14,7 +14,6 @@ from app.infrastructure.ingestion.crop import crop_image_to_box
 from app.infrastructure.ingestion.documents import build_crop_image
 from app.infrastructure.ingestion.repository import (
     INGESTION_BATCHES_COLLECTION,
-    BatchClosedError,
     claim_item,
     save_item_extraction_failure,
     save_item_extraction_success,
@@ -306,61 +305,44 @@ async def process_item(
         height=crop_height,
         uploaded_at=finished_at,
     )
-    try:
-        saved = await save_item_extraction_success(
-            database,
-            batch_id,
-            user_id,
-            item_id,
-            crop=crop_meta,
-            draft={
-                "text": normalized_text,
-                "problemType": result.problem_type,
-                "graphDsl": canonical_graph_dsl,
-                "correctAnswer": result.correct_answer,
-                "tags": [],
-                "subject": subject,
-            },
-            extraction={
-                "success": True,
-                "model": result.model,
-                "rawText": result.text,
-                "rawProblemType": result.problem_type,
-                "rawGraphDsl": result.graph_dsl,
-                "rawProviderResponse": result.raw_provider_response,
-                "failureCode": None,
-                "failureMessage": "; ".join(graph_dsl_reasons) or None,
-                "requestStartedAt": current,
-                "requestFinishedAt": finished_at,
-            },
-            lease_until=item.get("leaseUntil"),
-            now=finished_at,
-        )
-    except BatchClosedError:
-        # A close+cleanup raced the in-flight extraction: the fenced write
-        # refused the result, so the just-created crop must not be orphaned
-        # on a batch whose cleanup snapshot already ran (#726).
-        try:
-            storage.delete_object(settings.s3_bucket, crop_object_key)
-        except StorageObjectNotFoundError:
-            pass
-        logger.info(
-            "Discarding extraction result for %s: batch closed during extraction",
-            item_id,
-        )
-        return
+    saved = await save_item_extraction_success(
+        database,
+        batch_id,
+        user_id,
+        item_id,
+        crop=crop_meta,
+        draft={
+            "text": normalized_text,
+            "problemType": result.problem_type,
+            "graphDsl": canonical_graph_dsl,
+            "correctAnswer": result.correct_answer,
+            "tags": [],
+            "subject": subject,
+        },
+        extraction={
+            "success": True,
+            "model": result.model,
+            "rawText": result.text,
+            "rawProblemType": result.problem_type,
+            "rawGraphDsl": result.graph_dsl,
+            "rawProviderResponse": result.raw_provider_response,
+            "failureCode": None,
+            "failureMessage": "; ".join(graph_dsl_reasons) or None,
+            "requestStartedAt": current,
+            "requestFinishedAt": finished_at,
+        },
+        lease_until=item.get("leaseUntil"),
+        now=finished_at,
+    )
     if not saved:
-        # Confirmed rejected write (lost lease/variant confirmed): the crop
-        # belongs to no item — remove it (#726 review). An ambiguous database
+        # Confirmed rejected write (batch closed or lease lost): the crop
+        # belongs to no item — remove it (#726). An ambiguous database
         # failure keeps the crop: only a definite rejection may delete it.
         try:
             storage.delete_object(settings.s3_bucket, crop_object_key)
         except StorageObjectNotFoundError:
             pass
-        logger.info(
-            "Discarding extraction result for %s: lease no longer owned",
-            item_id,
-        )
+        logger.info("Discarding extraction result for %s: write rejected", item_id)
 
 
 async def claim_next_item(

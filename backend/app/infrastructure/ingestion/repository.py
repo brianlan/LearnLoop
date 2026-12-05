@@ -815,9 +815,10 @@ async def save_item_extraction_success(
 ) -> bool:
     """Persist an extraction result only if the caller still owns the lease.
 
-    Returns True when the write landed. A False return means the item was
-    deleted, already completed by a newer owner, or re-claimed with a new
-    lease; the caller must discard its stale result.
+    Returns True when the write landed. A False return is a definite
+    rejection — the batch was closed or deleted, the item was deleted or
+    re-claimed with a new lease, or a confirmed variant superseded it —
+    and the caller must discard its stale result.
     """
     await _load_batch_for_update(database, batch_id, user_id)
 
@@ -859,13 +860,9 @@ async def save_item_extraction_success(
     )
     if result is not None:
         return True
-    # Distinguish a closed batch from a lost lease: the caller must drop the
-    # just-created crop for a confirmed closed-batch rejection (#726).
-    batch = await _collection(database).find_one(
-        {"_id": _object_id(batch_id), "userId": user_id}
-    )
-    if batch is not None and batch.get("status") != BatchState.ACTIVE.value:
-        raise BatchClosedError("Batch is not active")
+    # A non-match is a definite rejection (closed batch, lost lease, or a
+    # confirmed variant): the caller drops its attempt-specific crop either
+    # way, so no read is spent distinguishing them (#726 review).
     return False
 
 
