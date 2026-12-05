@@ -33,10 +33,16 @@ VARIANT_MODE_RULES: dict[str, str] = {
         " roles of known and unknown quantities, the same key insight and solution strategy, and"
         " approximately the same difficulty and numeric complexity."
         " Substantially change the surface form where the problem permits it: scenario and domain"
-        " context, entities, sentence structure, information presentation order, and the concrete"
+        " context, entities, sentence structure, information presentation, and the concrete"
         " data. Number-only substitution, name or object substitution, synonym replacement, or a"
         " sentence-level paraphrase that leaves the problem recognizably the same is not a valid"
         " variant, even when the data changes."
+        " Use clear, student-friendly wording and explain unfamiliar terms, notation or invented rules."
+        " Present information in a natural reading order: introduce the relevant objects, categories"
+        " and quantities before stating conditions that depend on them, and keep related facts together"
+        " rather than interrupting an introduction with a later restriction."
+        " When helpful, include one brief, simple example that clarifies only their meaning without"
+        " revealing the key insight, solution steps or answer; otherwise keep the statement concise."
         " Do not expose the internal analysis or blueprint; return only the normal candidate JSON."
     ),
 }
