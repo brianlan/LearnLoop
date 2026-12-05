@@ -123,7 +123,10 @@ def is_batch_expired(batch: Document, *, now: datetime | None = None) -> bool:
         return False
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=UTC)
-    return expires_at < (now or _now())
+    # Inclusive cutoff: at exactly expiresAt the batch is expired for
+    # admission, matching the reads' ``expiresAt > now`` filter and the
+    # renewal guard's live-window predicate (#728).
+    return expires_at <= (now or _now())
 
 
 def _find_item(batch: Document, item_id: str) -> dict[str, Any] | None:

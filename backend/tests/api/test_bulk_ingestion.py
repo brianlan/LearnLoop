@@ -5361,3 +5361,122 @@ async def test_partial_submit_slides_batch_expiry(
     assert response.status_code == 200
     assert response.json()["submitSummary"]["status"] == "active"
     assert (await _stored_deadline(bulk_app, batch_id)) > seeded
+
+
+@pytest.mark.asyncio
+async def test_renewal_uses_request_configured_ttl(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+    helper_vlm: FakeHelperVLMClient,
+    math_ingestion_vlm: FakeIngestionVLMClient,
+) -> None:
+    """Renewal reads the request's SettingsDependency, like Create (#728)."""
+    from app.infrastructure.config.settings import Settings
+    from app.presentation.deps import get_app_settings
+
+    bulk_app.dependency_overrides[get_app_settings] = lambda: Settings(
+        s3_bucket="learnloop-media", bulk_ingestion_batch_ttl_seconds=120
+    )
+
+    # Upload: the stored deadline must be exactly activity + the override TTL.
+    t_before = datetime.now(UTC)
+    batch_id, _image_id = await create_batch_with_image(authenticated_bulk_client)
+    t_after = datetime.now(UTC)
+    stored = await _stored_deadline(bulk_app, batch_id)
+    assert t_before + timedelta(seconds=120) <= stored <= t_after + timedelta(
+        seconds=120
+    )
+
+    # Active submit: same seam, same configured TTL.
+    submit_batch_id, item_ids = await create_two_ready_items(
+        authenticated_bulk_client, bulk_app, helper_vlm, math_ingestion_vlm
+    )
+    await authenticated_bulk_client.patch(
+        f"/api/v1/ingestion-batches/{submit_batch_id}/items/{item_ids[0]}",
+        json={"correctAnswer": "A"},
+    )
+    t_before = datetime.now(UTC)
+    response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{submit_batch_id}/submit"
+    )
+    t_after = datetime.now(UTC)
+    assert response.status_code == 200
+    assert response.json()["submitSummary"]["status"] == "active"
+    stored = await _stored_deadline(bulk_app, submit_batch_id)
+    assert t_before + timedelta(seconds=120) <= stored <= t_after + timedelta(
+        seconds=120
+    )
+
+
+@pytest.mark.asyncio
+async def test_upload_rejected_at_exact_expiry_boundary(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At expiresAt == now admission rejects with BATCH_EXPIRED (#728)."""
+    from app.presentation import bulk_ingestion as bulk_ingestion_module
+
+    database: FakeDatabase = bulk_app.state.fake_database
+    batch_id, _image_id = await create_batch_with_image(authenticated_bulk_client)
+    fixed_now = datetime.now(UTC)
+    await database["ingestion_batches"].update_one(
+        {"_id": ObjectId(batch_id)}, {"$set": {"expiresAt": fixed_now}}
+    )
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):  # noqa: ARG003 - tz ignored for determinism
+            return fixed_now
+
+    # Pin the presentation clock: admission and renewal must share this
+    # one captured activity time (#728).
+    monkeypatch.setattr(bulk_ingestion_module, "datetime", FixedDatetime)
+
+
+    response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images",
+        files={"images": ("test.png", make_valid_png_bytes(), "image/png")},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "BATCH_EXPIRED"
+
+
+@pytest.mark.asyncio
+async def test_upload_before_expiry_renews_with_captured_activity_time(
+    authenticated_bulk_client: AsyncClient,
+    bulk_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admission and renewal share one captured activity time (#728).
+
+    With the clock fixed just before the deadline, the renewal candidate is
+    exactly fixed_now + the fixture's configured TTL; a renewal computed
+    from a later real-time sample would overshoot it.
+    """
+    from app.presentation import bulk_ingestion as bulk_ingestion_module
+
+    database: FakeDatabase = bulk_app.state.fake_database
+    batch_id, _image_id = await create_batch_with_image(authenticated_bulk_client)
+    fixed_now = datetime.now(UTC)
+    await database["ingestion_batches"].update_one(
+        {"_id": ObjectId(batch_id)},
+        {"$set": {"expiresAt": fixed_now + timedelta(seconds=1)}},
+    )
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):  # noqa: ARG003 - tz ignored for determinism
+            return fixed_now
+
+    monkeypatch.setattr(bulk_ingestion_module, "datetime", FixedDatetime)
+
+    response = await authenticated_bulk_client.post(
+        f"/api/v1/ingestion-batches/{batch_id}/images",
+        files={"images": ("test.png", make_valid_png_bytes(), "image/png")},
+    )
+    assert response.status_code == 201
+    assert (await _stored_deadline(bulk_app, batch_id)) == fixed_now + timedelta(
+        seconds=3600
+    )

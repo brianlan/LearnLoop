@@ -1703,7 +1703,9 @@ async def test_worker_extraction_write_does_not_extend_expiry(
     batch, image, items = await _batch_with_items(database, user_id, settings)
     item_id = items[0]["itemId"]
     coll = database[INGESTION_BATCHES_COLLECTION]
-    known_deadline = NOW + timedelta(hours=3)
+    # A live deadline SHORTER than NOW + fixture TTL: a mistaken renewal
+    # would move it to NOW + 3600 and this assertion would catch it.
+    known_deadline = NOW + timedelta(seconds=30)
     await coll.update_one(
         {"_id": batch["_id"]}, {"$set": {"expiresAt": known_deadline}}
     )
@@ -1724,3 +1726,56 @@ async def test_worker_extraction_write_does_not_extend_expiry(
 
     stored = await get_batch(database, batch["_id"], user_id)
     assert stored["expiresAt"] == known_deadline
+
+
+def test_is_batch_expired_is_inclusive_at_deadline() -> None:
+    """expiresAt == now counts as expired for admission (#728)."""
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    assert is_batch_expired({"expiresAt": now}, now=now)
+    assert is_batch_expired({"expiresAt": datetime(2026, 1, 1, 12, 0)}, now=now)
+    assert not is_batch_expired(
+        {"expiresAt": now + timedelta(seconds=1)}, now=now
+    )
+
+
+@pytest.mark.asyncio
+async def test_extend_batch_expiry_overlapping_writes_keep_latest(
+    database: FakeDatabase,
+    user_id: ObjectId,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An older renewal interleaved after a newer one cannot shorten (#728).
+
+    The newer write completes fully before the older write proceeds —
+    exactly the pause/resume overlap a non-atomic read/check/write loses.
+    """
+    batch = await create_batch(database, user_id, settings, now=NOW)
+    coll = database[INGESTION_BATCHES_COLLECTION]
+    real_update_one = coll.update_one
+    older_candidate = NOW + timedelta(seconds=30, hours=1)
+    newer_candidate = NOW + timedelta(seconds=60, hours=1)
+    fired = {"once": False}
+
+    async def overlapping_update_one(query, update, **kwargs):
+        if not fired["once"]:
+            fired["once"] = True
+            # The newer renewal completes entirely first.
+            await real_update_one(
+                {
+                    "_id": batch["_id"],
+                    "userId": user_id,
+                    "status": BatchState.ACTIVE.value,
+                },
+                {"$set": {"expiresAt": newer_candidate}},
+            )
+        return await real_update_one(query, update, **kwargs)
+
+    monkeypatch.setattr(coll, "update_one", overlapping_update_one)
+
+    await extend_batch_expiry(
+        database, batch["_id"], user_id, now=NOW + timedelta(seconds=30), ttl_seconds=3600
+    )
+
+    stored = await get_batch(database, batch["_id"], user_id)
+    assert stored["expiresAt"] == newer_candidate
